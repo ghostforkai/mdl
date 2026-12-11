@@ -1,0 +1,27 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Cache uv's wheel cache, keyed on uv.lock. prune-cache is off because the
+      # default CI prune drops pre-built wheels, and torch + its CUDA wheels are
+      # ~4 GB we don't want to re-download on every run.
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          prune-cache: false
+
+      - name: Install
+        run: uv sync --locked --python 3.12
+
+      - name: Test
+        run: uv run --python 3.12 pytest -q

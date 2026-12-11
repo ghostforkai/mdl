@@ -1,0 +1,748 @@
+"""
+ONNX backend — emits a self-contained ONNX ModelProto from an mdl IR graph.
+
+Stateless export (no KV cache). Every op maps to standard ONNX opset 17 ops.
+RoPE and GQA are decomposed into primitives — no custom kernels required.
+
+Usage:
+    from mdl.backends.onnx import emit
+    model_proto = emit(graph, input_shapes)
+    onnx.save(model_proto, "model.onnx")
+"""
+from __future__ import annotations
+from typing import Optional
+import numpy as np
+import onnx
+from onnx import helper, TensorProto, numpy_helper
+from ..ir.graph import Graph
+from ..ir.types import TensorType, DType
+from ..ir import ops as O
+
+OPSET = 17
+
+# ---------------------------------------------------------------------------
+# dtype helpers
+# ---------------------------------------------------------------------------
+
+_DTYPE_TO_TP = {
+    DType.F32:  TensorProto.FLOAT,
+    DType.F16:  TensorProto.FLOAT16,
+    DType.BF16: TensorProto.BFLOAT16,
+    DType.I32:  TensorProto.INT32,
+    DType.I64:  TensorProto.INT64,
+    DType.BOOL: TensorProto.BOOL,
+}
+
+_NP_DTYPE = {
+    DType.F32:  np.float32,
+    DType.F16:  np.float16,
+    DType.I32:  np.int32,
+    DType.I64:  np.int64,
+    DType.BOOL: bool,
+}
+
+
+def _tp(dtype: DType) -> int:
+    return _DTYPE_TO_TP[dtype]
+
+
+def _shape(t: TensorType) -> list:
+    return list(t.shape)
+
+
+# ---------------------------------------------------------------------------
+# Emitter state
+# ---------------------------------------------------------------------------
+
+class _Ctx:
+    """Mutable state threaded through the emitter."""
+
+    def __init__(self, shapes: dict[str, TensorType]):
+        self.shapes        = shapes          # value name → TensorType
+        self.nodes:   list = []
+        self.inits:   list = []              # initializers (weight tensors)
+        self._counter: dict[str, int] = {}
+        # Maps transposed value name → its pre-transpose source name.
+        # Used by GQA to recover flat [B, S, n*D] Q/K/V without emitting
+        # the transpose nodes that GQA doesn't need.
+        self.pre_transpose: dict[str, str] = {}
+        # Maps RoPEEmbedding op name → (cos_cache_init, sin_cache_init).
+        # cos/sin caches are [max_seq, head_dim/2] float32 initializers.
+        self.rope_caches: dict[str, tuple[str, str]] = {}
+        # Maps ApplyRoPE output names back to their pre-rope inputs (q, k).
+        # GQA reads these to get the pre-rope flat tensors.
+        self.pre_rope: dict[str, str] = {}
+        # Deduplication registry for rope caches: (theta, head_dim, max_seq) → (cos_name, sin_name)
+        self._rope_cache_registry: dict[tuple, tuple[str, str]] = {}
+        # Set of ApplyRoPE output value names that feed into a GQAAttention op.
+        # When an ApplyRoPE output is in this set it becomes a no-op (RoPE is
+        # fused into GroupQueryAttention). Otherwise RotaryEmbedding handles it.
+        self.gqa_rope_outputs: set[str] = set()
+        # Maps ApplyRoPE output name → (cos_cache, sin_cache, num_heads, head_dim)
+        # so FullAttention/SlidingWindowAttention can emit com.microsoft.RotaryEmbedding.
+        self.mha_rope_info: dict[str, tuple] = {}
+
+    def fresh(self, prefix: str) -> str:
+        n = self._counter.get(prefix, 0)
+        self._counter[prefix] = n + 1
+        return f"_{prefix}_{n}"
+
+    def dtype_of(self, name: str) -> DType:
+        return self.shapes[name].dtype
+
+    def shape_of(self, name: str) -> list:
+        return list(self.shapes[name].shape)
+
+    def tp_of(self, name: str) -> int:
+        return _tp(self.dtype_of(name))
+
+    def node(self, op: str, inputs: list[str], outputs: list[str],
+             name: str = "", **attrs) -> onnx.NodeProto:
+        n = helper.make_node(op, inputs=inputs, outputs=outputs,
+                             name=name, **attrs)
+        self.nodes.append(n)
+        return n
+
+    def const_tensor(self, name: str, arr: np.ndarray) -> str:
+        init = numpy_helper.from_array(arr, name=name)
+        self.inits.append(init)
+        return name
+
+    def const_scalar(self, prefix: str, value, dtype: np.dtype) -> str:
+        name = self.fresh(prefix)
+        arr  = np.array(value, dtype=dtype)
+        return self.const_tensor(name, arr)
+
+    def const_1d(self, prefix: str, values, dtype: np.dtype) -> str:
+        name = self.fresh(prefix)
+        arr  = np.array(values, dtype=dtype)
+        return self.const_tensor(name, arr)
+
+    def linear(self, x: str, out_name: str, op_name: str,
+               in_features: int, out_features: int, bias: bool) -> None:
+        """Emit a Linear projection using MatMul + optional Add.
+        Works for any input rank (2D, 3D, ...).
+        Weight initializer is named {op_name}.weight (matching PyTorch state_dict).
+        """
+        w  = f"{op_name}.weight"
+        wt = self.fresh(f"{op_name}_wt")
+        self.const_tensor(w, np.zeros((out_features, in_features), dtype=np.float32))
+        self.node("Transpose", [w], [wt], name=f"{op_name}_wt", perm=[1, 0])
+        if bias:
+            mm = self.fresh(f"{op_name}_mm")
+            b  = f"{op_name}.bias"
+            self.const_tensor(b, np.zeros((out_features,), dtype=np.float32))
+            self.node("MatMul", [x, wt], [mm], name=f"{op_name}_mm")
+            self.node("Add",    [mm, b], [out_name], name=op_name)
+        else:
+            self.node("MatMul", [x, wt], [out_name], name=op_name)
+
+
+# ---------------------------------------------------------------------------
+# Per-op ONNX lowering
+# ---------------------------------------------------------------------------
+
+def _lower_op(op, ctx: _Ctx) -> None:
+    t    = type(op).__name__
+    ins  = op.inputs
+    outs = op.outputs
+
+    # --- Embedding ---
+    if t == "Embedding":
+        w = f"{op.name}.weight"
+        ctx.const_tensor(w, np.zeros((op.vocab_size, op.embedding_dim), dtype=np.float32))
+        ctx.node("Gather", [w, ins[0]], outs, name=op.name, axis=0)
+        return
+
+    # --- Linear ---
+    if t == "Linear":
+        ctx.linear(ins[0], outs[0], op.name, op.in_features, op.out_features, op.bias)
+        return
+
+    # --- RMSNorm ---
+    if t == "RMSNorm":
+        # ONNX opset 18 has GroupNormalization; opset 17 doesn't have RMSNorm.
+        # Decompose: x / sqrt(mean(x^2) + eps) * weight
+        x      = ins[0]
+        sq     = ctx.fresh(f"{op.name}_sq")
+        mean_  = ctx.fresh(f"{op.name}_mean")
+        eps_t  = ctx.fresh(f"{op.name}_eps")
+        add_   = ctx.fresh(f"{op.name}_add")
+        rsqrt_ = ctx.fresh(f"{op.name}_rsqrt")
+        scale_ = ctx.fresh(f"{op.name}_scale")
+        w      = f"{op.name}.weight"
+        ctx.const_tensor(w, np.ones((op.normalized_dim,), dtype=np.float32))
+        ctx.const_tensor(eps_t, np.array(op.eps, dtype=np.float32))
+        ctx.node("Mul",       [x, x],          [sq],     name=f"{op.name}_sq")
+        ctx.node("ReduceMean",[sq],             [mean_],  name=f"{op.name}_mean",   axes=[-1], keepdims=1)
+        ctx.node("Add",       [mean_, eps_t],   [add_],   name=f"{op.name}_eps")
+        ctx.node("Sqrt",      [add_],           [rsqrt_], name=f"{op.name}_sqrt")
+        ctx.node("Div",       [x, rsqrt_],      [scale_], name=f"{op.name}_div")
+        ctx.node("Mul",       [scale_, w],      outs,     name=op.name)
+        return
+
+    # --- LayerNorm ---
+    if t == "LayerNorm":
+        x = ins[0]
+        w = f"{op.name}.weight"
+        ctx.const_tensor(w, np.ones((op.normalized_dim,), dtype=np.float32))
+        b = f"{op.name}.bias" if op.bias else ctx.fresh(f"{op.name}_b_zero")
+        ctx.const_tensor(b, np.zeros((op.normalized_dim,), dtype=np.float32))
+        ctx.node("LayerNormalization", [x, w, b], outs,
+                 name=op.name, epsilon=op.eps, axis=-1)
+        return
+
+    # --- Add / Mul ---
+    if t == "Add":
+        ctx.node("Add", ins, outs, name=op.name)
+        return
+
+    if t == "Mul":
+        ctx.node("Mul", ins, outs, name=op.name)
+        return
+
+    # --- Activations ---
+    if t == "SiLU":
+        ctx.node("Sigmoid", [ins[0]], [ctx.fresh(f"{op.name}_sig")], name=f"{op.name}_sig")
+        sig = ctx.nodes[-1].output[0]
+        ctx.node("Mul", [ins[0], sig], outs, name=op.name)
+        return
+
+    if t == "GELU":
+        if op.approximate:
+            ctx.node("Gelu", ins, outs, name=op.name, domain="com.microsoft")
+        else:
+            ctx.node("Gelu", ins, outs, name=op.name, domain="com.microsoft")
+        return
+
+    if t == "Softmax":
+        ctx.node("Softmax", ins, outs, name=op.name, axis=op.dim)
+        return
+
+    # --- Dropout (identity at inference) ---
+    if t == "Dropout":
+        ctx.node("Identity", [ins[0]], outs, name=op.name)
+        return
+
+    # --- Shape ops ---
+    if t == "Reshape":
+        shape_vals = [d if isinstance(d, int) else 0 for d in op.shape]
+        shape_t = ctx.const_1d(f"{op.name}_shape", shape_vals, np.int64)
+        ctx.node("Reshape", [ins[0], shape_t], outs, name=op.name)
+        return
+
+    if t == "Transpose":
+        ndim = len(ctx.shapes[ins[0]].shape)
+        perm = list(range(ndim))
+        perm[op.dim0], perm[op.dim1] = perm[op.dim1], perm[op.dim0]
+        ctx.node("Transpose", [ins[0]], outs, name=op.name, perm=perm)
+        # Record so GQA can recover the pre-transpose flat tensor
+        ctx.pre_transpose[outs[0]] = ins[0]
+        return
+
+    if t == "Unbind":
+        # Split along dim into N tensors of size 1, then Squeeze
+        n      = len(outs)
+        splits = ctx.fresh(f"{op.name}_split")
+        split_sizes = ctx.const_1d(f"{op.name}_sizes", [1] * n, np.int64)
+        raw_outs = [ctx.fresh(f"{op.name}_s{i}") for i in range(n)]
+        ctx.node("Split", [ins[0], split_sizes], raw_outs, name=f"{op.name}_split", axis=op.dim)
+        for raw, out in zip(raw_outs, outs):
+            ctx.node("Squeeze", [raw], [out], name=f"{op.name}_sq_{out}", axes=[op.dim])
+        return
+
+    if t == "Chunk":
+        n     = op.chunks
+        ctx.node("Split", [ins[0]], outs, name=op.name, axis=op.dim, num_outputs=n)
+        return
+
+    if t == "CLSPool":
+        # x[:, 0, :] — use Gather on axis 1
+        idx = ctx.const_scalar(f"{op.name}_idx", 0, np.int64)
+        ctx.node("Gather", [ins[0], idx], outs, name=op.name, axis=1)
+        return
+
+    if t == "MaskedMean":
+        x, mask = ins
+        # unsqueeze mask to [..., 1] then mul, sum, div
+        mask_u  = ctx.fresh(f"{op.name}_mask_u")
+        axes_t  = ctx.const_1d(f"{op.name}_axes", [-1], np.int64)
+        ctx.node("Unsqueeze", [mask, axes_t], [mask_u], name=f"{op.name}_unsq")
+        weighted = ctx.fresh(f"{op.name}_w")
+        ctx.node("Mul", [x, mask_u], [weighted], name=f"{op.name}_mul")
+        summed   = ctx.fresh(f"{op.name}_sum")
+        sum_ax   = ctx.const_1d(f"{op.name}_sum_ax", [op.seq_dim], np.int64)
+        ctx.node("ReduceSum", [weighted, sum_ax], [summed], name=f"{op.name}_sum", keepdims=0)
+        cnt      = ctx.fresh(f"{op.name}_cnt")
+        ctx.node("ReduceSum", [mask, sum_ax], [cnt], name=f"{op.name}_cnt", keepdims=1)
+        ctx.node("Div", [summed, cnt], outs, name=op.name)
+        return
+
+    if t == "Gather":
+        ctx.node("Gather", ins, outs, name=op.name, axis=op.dim)
+        return
+
+    # --- SeparateQKVProject ---
+    if t == "SeparateQKVProject":
+        q_out, k_out, v_out = outs
+        for proj_out, n_heads, proj_suffix in [
+            (q_out, op.num_heads,    "q"),
+            (k_out, op.num_kv_heads, "k"),
+            (v_out, op.num_kv_heads, "v"),
+        ]:
+            raw = ctx.fresh(f"{op.name}_{proj_suffix}_raw")
+            ctx.linear(ins[0], raw, f"{op.name}_{proj_suffix}",
+                       op.hidden_size, n_heads * op.head_dim, op.bias)
+            # unflatten last dim: [B, S, n_heads*head_dim] → [B, S, n_heads, head_dim]
+            new_shape = ctx.const_1d(
+                f"{op.name}_{proj_suffix}_shape",
+                [0, 0, n_heads, op.head_dim],
+                np.int64,
+            )
+            ctx.node("Reshape", [raw, new_shape], [proj_out],
+                     name=f"{op.name}_{proj_suffix}_reshape")
+        return
+
+    # --- CausalMask ---
+    if t == "CausalMask":
+        # Build [1, 1, S, S] upper-triangular mask with -inf above diagonal.
+        # S is symbolic so we compute it at runtime using Shape + Slice.
+        x      = ins[0]
+        s_full = ctx.fresh(f"{op.name}_shape_full")
+        s_val  = ctx.fresh(f"{op.name}_S")
+        ctx.node("Shape", [x], [s_full], name=f"{op.name}_shape")
+        idx1   = ctx.const_1d(f"{op.name}_idx1", [1], np.int64)
+        idx2   = ctx.const_1d(f"{op.name}_idx2", [2], np.int64)
+        s_sliced = ctx.fresh(f"{op.name}_S_sliced")
+        ctx.node("Slice", [s_full, idx1, idx2], [s_sliced], name=f"{op.name}_slice_s")
+        ax0_sq = ctx.const_1d(f"{op.name}_sq_ax", [0], np.int64)
+        ctx.node("Squeeze", [s_sliced, ax0_sq], [s_val], name=f"{op.name}_squeeze_s")
+        # [S, S] range grid
+        range_s = ctx.fresh(f"{op.name}_range")
+        zero_   = ctx.const_scalar(f"{op.name}_zero", 0, np.int64)
+        one_    = ctx.const_scalar(f"{op.name}_one",  1, np.int64)
+        ctx.node("Range", [zero_, s_val, one_], [range_s], name=f"{op.name}_range")
+        # outer compare: col > row  → True above diagonal
+        row_ = ctx.fresh(f"{op.name}_row")
+        col_ = ctx.fresh(f"{op.name}_col")
+        ax0  = ctx.const_1d(f"{op.name}_ax0", [0], np.int64)
+        ax1  = ctx.const_1d(f"{op.name}_ax1", [1], np.int64)
+        ctx.node("Unsqueeze", [range_s, ax1], [row_], name=f"{op.name}_row_unsq")   # [S, 1]
+        ctx.node("Unsqueeze", [range_s, ax0], [col_], name=f"{op.name}_col_unsq")   # [1, S]
+        mask_bool = ctx.fresh(f"{op.name}_bool")
+        ctx.node("Greater", [col_, row_], [mask_bool], name=f"{op.name}_gt")         # [S, S]
+        # cast bool to float, then -inf where True
+        neginf_  = ctx.const_scalar(f"{op.name}_neginf", float("-inf"), np.float32)
+        zero_f   = ctx.const_scalar(f"{op.name}_zerof",  0.0,           np.float32)
+        mask_f   = ctx.fresh(f"{op.name}_f")
+        ctx.node("Where", [mask_bool, neginf_, zero_f], [mask_f], name=f"{op.name}_where")
+        # unsqueeze to [1, 1, S, S]
+        uq_axes  = ctx.const_1d(f"{op.name}_uq_axes", [0, 1], np.int64)
+        ctx.node("Unsqueeze", [mask_f, uq_axes], outs, name=op.name)
+        return
+
+    # --- RoPEEmbedding ---
+    if t == "RoPEEmbedding":
+        # Precompute cos/sin cache as static initializers: [max_seq, head_dim/2].
+        # All layers with the same (theta, head_dim, max_seq) share a single cache
+        # to avoid duplicating gigabytes of rope data.
+        half    = op.head_dim // 2
+        max_seq = op.max_seq_len
+
+        cache_key = (op.rope_theta, op.head_dim, max_seq)
+        if cache_key not in ctx._rope_cache_registry:
+            pos_arr  = np.arange(max_seq, dtype=np.float32)
+            freq_arr = 1.0 / (op.rope_theta ** (np.arange(0, half, dtype=np.float32) / half))
+            t_arr    = np.outer(pos_arr, freq_arr).astype(np.float32)
+            theta_tag = str(int(op.rope_theta)) if op.rope_theta == int(op.rope_theta) else str(op.rope_theta).replace('.','_')
+            cos_name = f"rope_cos_cache_{theta_tag}_{half}_{max_seq}"
+            sin_name = f"rope_sin_cache_{theta_tag}_{half}_{max_seq}"
+            ctx.const_tensor(cos_name, np.cos(t_arr))
+            ctx.const_tensor(sin_name, np.sin(t_arr))
+            ctx._rope_cache_registry[cache_key] = (cos_name, sin_name)
+
+        cos_name, sin_name = ctx._rope_cache_registry[cache_key]
+
+        # Index by IR output names so ApplyRoPE can look up the cache by input name
+        cos_out, sin_out = outs
+        ctx.rope_caches[cos_out] = (cos_name, sin_name)
+        ctx.rope_caches[sin_out] = (cos_name, sin_name)
+
+        # Identity nodes keep the graph structurally valid
+        ctx.node("Identity", [cos_name], [cos_out], name=f"{op.name}_cos_id")
+        ctx.node("Identity", [sin_name], [sin_out], name=f"{op.name}_sin_id")
+        return
+
+    # --- ApplyRoPE ---
+    if t == "ApplyRoPE":
+        q, k, cos, sin = ins
+        q_out, k_out   = outs
+
+        if q_out in ctx.gqa_rope_outputs:
+            # GQA path: fused into GroupQueryAttention — be a no-op.
+            # Record aliases so GQA can walk back to the flat pre-transpose tensor.
+            ctx.node("Identity", [q], [q_out], name=f"{op.name}_q_id")
+            ctx.node("Identity", [k], [k_out], name=f"{op.name}_k_id")
+            ctx.pre_rope[q_out] = q
+            ctx.pre_rope[k_out] = k
+            if cos in ctx.rope_caches:
+                ctx.rope_caches[q_out] = ctx.rope_caches[cos]
+                ctx.rope_caches[k_out] = ctx.rope_caches[cos]
+        else:
+            # Non-GQA path (FullAttention / SlidingWindowAttention):
+            # Use com.microsoft.RotaryEmbedding on flat [B, S, n*D] tensors.
+            # Q/K are currently [B, H, S, D] (post-transpose). Undo the transpose
+            # to get back to [B, S, n*D], apply RotaryEmbedding, store the result
+            # so FullAttention/SlidingWindowAttention can use it directly.
+            cos_cache_name, sin_cache_name = ctx.rope_caches.get(cos, (cos, sin))
+
+            # Get the pre-transpose flat tensors via pre_transpose map
+            q_pre = ctx.pre_transpose.get(q, q)  # [B, S, n_heads, head_dim]
+            k_pre = ctx.pre_transpose.get(k, k)
+
+            # Flatten [B, S, H, D] → [B, S, H*D]
+            def _flatten_to_bsd(name, prefix):
+                shp = ctx.shapes.get(name)
+                if shp and len(shp.shape) == 4:
+                    flat = ctx.fresh(f"{prefix}_flat")
+                    rshp = ctx.const_1d(f"{prefix}_rshp", [0, 0, -1], np.int64)
+                    ctx.node("Reshape", [name, rshp], [flat], name=f"{prefix}_flat")
+                    return flat
+                return name
+
+            q_flat_in = _flatten_to_bsd(q_pre, f"{op.name}_qpre")
+            k_flat_in = _flatten_to_bsd(k_pre, f"{op.name}_kpre")
+
+            # Infer num_heads and head_dim from shapes
+            q_shp  = ctx.shapes.get(q_pre) or ctx.shapes.get(q)
+            n_heads  = q_shp.shape[-2] if q_shp and len(q_shp.shape) == 4 else 0
+            head_dim = q_shp.shape[-1] if q_shp and len(q_shp.shape) == 4 else 0
+
+            # Cast position_ids to int32 (RotaryEmbedding requires int32/int64 — ORT prefers int64)
+            pos_i64 = "position_ids"
+
+            ctx.node("RotaryEmbedding",
+                     [q_flat_in, pos_i64, cos_cache_name, sin_cache_name],
+                     [q_out], name=f"{op.name}_q_rope",
+                     domain="com.microsoft",
+                     interleaved=0,
+                     num_heads=int(n_heads) if isinstance(n_heads, int) else 0)
+            ctx.node("RotaryEmbedding",
+                     [k_flat_in, pos_i64, cos_cache_name, sin_cache_name],
+                     [k_out], name=f"{op.name}_k_rope",
+                     domain="com.microsoft",
+                     interleaved=0,
+                     num_heads=int(n_heads) if isinstance(n_heads, int) else 0)
+
+            # Store info so FullAttention/SlidingWindowAttention can find the flat rotated tensors
+            ctx.mha_rope_info[q_out] = (cos_cache_name, sin_cache_name, n_heads, head_dim)
+            ctx.mha_rope_info[k_out] = (cos_cache_name, sin_cache_name, n_heads, head_dim)
+            # Also record pre_rope so MHA can find the V flat tensor (V has no rope)
+            ctx.pre_rope[q_out] = q_pre
+            ctx.pre_rope[k_out] = k_pre
+        return
+
+    # --- GQAAttention ---
+    if t == "GQAAttention":
+        # Use com.microsoft.GroupQueryAttention — a single fused kernel that
+        # handles GQA repeat, causal masking, scaling, and (optionally) RoPE.
+        #
+        # Expected input shapes (flat, not transposed):
+        #   Q: [B, S, num_heads * head_dim]
+        #   K: [B, S, kv_num_heads * head_dim]
+        #   V: [B, S, kv_num_heads * head_dim]
+        #
+        # The IR graph transposes Q/K/V to [B,H,S,D] before this op and applies
+        # RoPE. We recover the original flat tensors via pre_transpose + pre_rope.
+        q_ir, k_ir, v_ir, _mask = ins
+        scale = op.scale if op.scale is not None else op.head_dim ** -0.5
+
+        def _flat(name: str, prefix: str) -> str:
+            """Walk back through ApplyRoPE and Transpose to reach [B,S,n*D].
+            SeparateQKVProject emits [B,S,n_heads,head_dim] — we flatten last 2 dims."""
+            # Step 1: undo ApplyRoPE alias
+            src = ctx.pre_rope.get(name, name)
+            # Step 2: undo Transpose alias
+            src = ctx.pre_transpose.get(src, src)
+            # Step 3: if still 4D [B,S,H,D], flatten to [B,S,H*D]
+            shape = ctx.shapes.get(src)
+            if shape is not None and len(shape.shape) == 4:
+                flat = ctx.fresh(f"{prefix}_flat")
+                rshp = ctx.const_1d(f"{prefix}_flat_shp", [0, 0, -1], np.int64)
+                ctx.node("Reshape", [src, rshp], [flat], name=f"{prefix}_flat")
+                return flat
+            return src
+
+        q_flat = _flat(q_ir, f"{op.name}_q")
+        k_flat = _flat(k_ir, f"{op.name}_k")
+        v_flat = _flat(v_ir, f"{op.name}_v")
+
+        # Look up the precomputed cos/sin cache for this layer's RoPE.
+        # ApplyRoPE forwarded the cache entry keyed by its output names (q_ir, k_ir).
+        do_rotary = 0
+        cos_cache = ""
+        sin_cache = ""
+        if q_ir in ctx.rope_caches:
+            cos_cache, sin_cache = ctx.rope_caches[q_ir]
+            do_rotary = 1
+
+        # seqlens_k: [B] int32 — number of tokens per sequence (= S for full prefill).
+        # total_seq_len: scalar int32 — same as S (no past KV).
+        # Both are required when passing cos/sin caches at inputs 7/8.
+        # We derive them at runtime from q_flat shape [B, S, n*D].
+        q_shape_full = ctx.fresh(f"{op.name}_qshape")
+        ctx.node("Shape", [q_flat], [q_shape_full], name=f"{op.name}_qshape")
+        # S = q_shape[1]
+        s_sliced = ctx.fresh(f"{op.name}_s_slice")
+        idx1 = ctx.const_1d(f"{op.name}_si1", [1], np.int64)
+        idx2 = ctx.const_1d(f"{op.name}_si2", [2], np.int64)
+        ctx.node("Slice", [q_shape_full, idx1, idx2], [s_sliced], name=f"{op.name}_s_slice")
+        # squeeze to scalar int64, cast to int32
+        ax0   = ctx.const_1d(f"{op.name}_sq_ax", [0], np.int64)
+        s_i64 = ctx.fresh(f"{op.name}_s_i64")
+        ctx.node("Squeeze", [s_sliced, ax0], [s_i64], name=f"{op.name}_s_sq")
+        # total_seq_len = S (total sequence length including current tokens)
+        total_seq = ctx.fresh(f"{op.name}_total_seq")
+        ctx.node("Cast", [s_i64], [total_seq], name=f"{op.name}_total_cast",
+                 to=TensorProto.INT32)
+        # seqlens_k = S - 1 (0-based index of last token, per GQA convention)
+        one_i32 = ctx.const_scalar(f"{op.name}_one32", np.int32(1), np.int32)
+        total_seq_m1 = ctx.fresh(f"{op.name}_total_m1")
+        ctx.node("Sub", [total_seq, one_i32], [total_seq_m1], name=f"{op.name}_total_m1")
+        # B = q_shape[0] → use Expand to broadcast S → [B] seqlens_k
+        b_sliced = ctx.fresh(f"{op.name}_b_slice")
+        idx0 = ctx.const_1d(f"{op.name}_bi0", [0], np.int64)
+        idx1b = ctx.const_1d(f"{op.name}_bi1", [1], np.int64)
+        ctx.node("Slice", [q_shape_full, idx0, idx1b], [b_sliced], name=f"{op.name}_b_slice")
+        b_i64 = ctx.fresh(f"{op.name}_b_i64")
+        ctx.node("Squeeze", [b_sliced, ax0], [b_i64], name=f"{op.name}_b_sq")
+        b_shape = ctx.fresh(f"{op.name}_b_shape")
+        ctx.node("Unsqueeze", [b_i64, ax0], [b_shape], name=f"{op.name}_b_unsq")
+        seqlens_k = ctx.fresh(f"{op.name}_seqlens_k")
+        ctx.node("Expand", [total_seq_m1, b_shape], [seqlens_k], name=f"{op.name}_seqlens_expand")
+
+        # GQA requires at minimum 3 outputs: attn_out, present_key, present_value.
+        present_k = ctx.fresh(f"{op.name}_pk")
+        present_v = ctx.fresh(f"{op.name}_pv")
+        ctx.node(
+            "GroupQueryAttention",
+            inputs=[
+                q_flat,    # 0: query  [B, S, num_heads * head_dim]
+                k_flat,    # 1: key    [B, S, kv_num_heads * head_dim]
+                v_flat,    # 2: value  [B, S, kv_num_heads * head_dim]
+                "",        # 3: past_key   (stateless — no KV cache)
+                "",        # 4: past_value
+                seqlens_k, # 5: seqlens_k  [B] int32
+                total_seq, # 6: total_seq_len  scalar int32
+                cos_cache, # 7: cos_cache  (empty string if no RoPE)
+                sin_cache, # 8: sin_cache
+            ],
+            outputs=[outs[0], present_k, present_v],
+            name=op.name,
+            domain="com.microsoft",
+            num_heads=op.num_heads,
+            kv_num_heads=op.num_kv_heads,
+            scale=float(scale),
+            do_rotary=do_rotary,
+            rotary_interleaved=0,
+            local_window_size=-1,
+        )
+        return
+
+    # --- FullAttention / SlidingWindowAttention ---
+    if t in ("FullAttention", "SlidingWindowAttention"):
+        # Use com.microsoft.MultiHeadAttention.
+        # Q/K are outputs of com.microsoft.RotaryEmbedding — already flat [B, S, n*D].
+        # V skips RoPE; recover its pre-transpose flat form via pre_transpose map.
+        # The attention mask is wired to slot 5 (add_qk) — MHA adds it to raw
+        # scores before softmax, so -inf positions are masked out. This is how
+        # sliding window constraint is enforced for local layers.
+        q, k, v, mask_name = ins
+        scale = op.scale if op.scale is not None else op.head_dim ** -0.5
+
+        # Q/K already flat [B, S, n*D] from RotaryEmbedding output
+        q_flat = q
+        k_flat = k
+
+        # V: [B, S, H, D] pre-transpose → flatten to [B, S, n*D]
+        v_pre  = ctx.pre_transpose.get(v, v)
+        v_flat = ctx.fresh(f"{op.name}_v_flat")
+        v_rshp = ctx.const_1d(f"{op.name}_v_rshp", [0, 0, -1], np.int64)
+        ctx.node("Reshape", [v_pre, v_rshp], [v_flat], name=f"{op.name}_v_flat")
+
+        present_k = ctx.fresh(f"{op.name}_pk")
+        present_v = ctx.fresh(f"{op.name}_pv")
+        ctx.node(
+            "MultiHeadAttention",
+            inputs=[
+                q_flat,    # 0: query    [B, S, n*D]
+                k_flat,    # 1: key      [B, S, n*D]
+                v_flat,    # 2: value    [B, S, n*D]
+                "",        # 3: bias
+                "",        # 4: key_padding_mask
+                mask_name, # 5: add_qk  added to scores — enforces sliding window
+                "",        # 6: past_key
+                "",        # 7: past_value
+            ],
+            outputs=[outs[0], present_k, present_v],
+            name=op.name,
+            domain="com.microsoft",
+            num_heads=op.num_heads,
+            scale=float(scale),
+        )
+        return
+
+    # --- QKVProject ---
+    if t == "QKVProject":
+        raw = ctx.fresh(f"{op.name}_raw")
+        ctx.linear(ins[0], raw, op.name,
+                   op.hidden_size, 3 * op.num_heads * op.head_dim, op.bias)
+        # reshape to [B, S, 3, H, D] then split
+        q_out, k_out, v_out = outs
+        shape_t = ctx.const_1d(f"{op.name}_shape", [0, 0, 3, op.num_heads, op.head_dim], np.int64)
+        viewed  = ctx.fresh(f"{op.name}_v")
+        ctx.node("Reshape", [raw, shape_t], [viewed], name=f"{op.name}_view")
+        one_    = ctx.const_1d(f"{op.name}_ones", [1, 1, 1], np.int64)
+        q_r     = ctx.fresh(f"{op.name}_qr")
+        k_r     = ctx.fresh(f"{op.name}_kr")
+        v_r     = ctx.fresh(f"{op.name}_vr")
+        ctx.node("Split", [viewed, one_], [q_r, k_r, v_r], name=f"{op.name}_split", axis=2)
+        ax_t    = ctx.const_1d(f"{op.name}_sq_ax", [2], np.int64)
+        ctx.node("Squeeze", [q_r, ax_t], [q_out], name=f"{op.name}_sq_q")
+        ctx.node("Squeeze", [k_r, ax_t], [k_out], name=f"{op.name}_sq_k")
+        ctx.node("Squeeze", [v_r, ax_t], [v_out], name=f"{op.name}_sq_v")
+        return
+
+    # --- GLULinear ---
+    if t == "GLULinear":
+        raw = ctx.fresh(f"{op.name}_raw")
+        ctx.linear(ins[0], raw, f"{op.name}_proj",
+                   op.in_features, op.out_features * 2, op.bias)
+        a_ = ctx.fresh(f"{op.name}_a")
+        b_ = ctx.fresh(f"{op.name}_b_")
+        split_half = ctx.const_1d(f"{op.name}_split_sz", [op.out_features, op.out_features], np.int64)
+        ctx.node("Split", [raw, split_half], [a_, b_], name=f"{op.name}_split", axis=-1)
+        if op.activation == "silu":
+            sig_ = ctx.fresh(f"{op.name}_sig")
+            ctx.node("Sigmoid", [a_], [sig_], name=f"{op.name}_sig")
+            act_ = ctx.fresh(f"{op.name}_act")
+            ctx.node("Mul", [a_, sig_], [act_], name=f"{op.name}_silu")
+        else:
+            act_ = ctx.fresh(f"{op.name}_act")
+            ctx.node("Gelu", [a_], [act_], name=f"{op.name}_gelu", domain="com.microsoft")
+        ctx.node("Mul", [act_, b_], outs, name=op.name)
+        return
+
+    # --- Loss ops (inference export — identity passthrough) ---
+    if t in ("CrossEntropyLoss", "MSELoss", "BCEWithLogitsLoss"):
+        # Not meaningful for inference export; pass logits through
+        ctx.node("Identity", [ins[0]], outs, name=op.name)
+        return
+
+    # --- Control flow: not supported in stateless export ---
+    if t in ("If", "ForLoop", "WhileLoop"):
+        raise NotImplementedError(
+            f"Control flow op '{t}' is not supported in the stateless ONNX export. "
+            "Use the PyTorch backend for models with dynamic control flow."
+        )
+
+    raise NotImplementedError(f"No ONNX lowering for op type '{t}'")
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+def emit(
+    graph: Graph,
+    input_shapes: dict[str, TensorType],
+    *,
+    opset: int = OPSET,
+) -> onnx.ModelProto:
+    """
+    Lower an mdl IR graph to an ONNX ModelProto.
+
+    Args:
+        graph:        the IR graph to export
+        input_shapes: concrete or symbolic TensorTypes for each graph input,
+                      e.g. {"input_ids": TensorType((1, 16), DType.I64), ...}
+        opset:        ONNX opset version (default 17)
+
+    Returns:
+        onnx.ModelProto — save with onnx.save(proto, path)
+    """
+    from ..ir.shape import infer_shapes
+    shapes = infer_shapes(graph, input_shapes)
+
+    ctx = _Ctx(shapes)
+
+    # Pre-scan: find ApplyRoPE outputs that feed directly into GQAAttention.
+    # Those get the fused do_rotary=1 treatment; all others emit primitive nodes.
+    for op in graph.ops:
+        if type(op).__name__ == "GQAAttention":
+            # GQA inputs are [q, k, v, mask] — q and k come from ApplyRoPE outputs
+            for inp in op.inputs[:2]:
+                ctx.gqa_rope_outputs.add(inp)
+
+    # Lower every op
+    for op in graph.ops:
+        _lower_op(op, ctx)
+
+    # Dead node elimination: remove any node whose outputs are never consumed.
+    # This cleans up Identity stubs from RoPEEmbedding and unused Transpose nodes
+    # that exist only so pre_transpose lookups work but are never referenced in
+    # the actual ONNX data flow.
+    def _eliminate_dead_nodes(nodes: list, graph_output_names: set) -> list:
+        # Build set of all consumed input names
+        consumed: set[str] = set(graph_output_names)
+        for n in nodes:
+            for inp in n.input:
+                if inp:
+                    consumed.add(inp)
+        # Keep nodes that produce at least one consumed output
+        live = [n for n in nodes if any(o in consumed for o in n.output if o)]
+        # Repeat until stable (handles chains of dead nodes)
+        if len(live) < len(nodes):
+            return _eliminate_dead_nodes(live, graph_output_names)
+        return live
+
+    graph_output_names = set(graph.outputs)
+    ctx.nodes = _eliminate_dead_nodes(ctx.nodes, graph_output_names)
+
+    def _onnx_dim(d) -> str | int:
+        # Keep symbolic dims as strings (dynamic), concrete ints stay concrete
+        return d if isinstance(d, int) else str(d)
+
+    # Build graph inputs
+    graph_inputs = []
+    for name in graph.inputs:
+        t  = shapes[name]
+        vi = helper.make_tensor_value_info(name, _tp(t.dtype),
+                                           [_onnx_dim(d) for d in t.shape])
+        graph_inputs.append(vi)
+
+    # Build graph outputs
+    graph_outputs = []
+    for name in graph.outputs:
+        t  = shapes[name]
+        vi = helper.make_tensor_value_info(name, _tp(t.dtype),
+                                           [_onnx_dim(d) for d in t.shape])
+        graph_outputs.append(vi)
+
+    onnx_graph = helper.make_graph(
+        ctx.nodes,
+        graph.name,
+        graph_inputs,
+        graph_outputs,
+        initializer=ctx.inits,
+    )
+
+    model = helper.make_model(
+        onnx_graph,
+        opset_imports=[
+            helper.make_opsetid("", opset),
+            helper.make_opsetid("com.microsoft", 1),
+        ],
+    )
+    model.ir_version = 8
+    return model

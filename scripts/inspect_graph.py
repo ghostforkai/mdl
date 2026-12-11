@@ -1,0 +1,88 @@
+"""
+Inspect the IR graph for any built-in model.
+
+Usage:
+    uv run python scripts/inspect_graph.py <model> [--emit]
+
+Models:
+    modernbert          ModernBERT base encoder
+    modernbert-mlm      ModernBERT masked LM head
+    llama               LLaMA (tiny default config)
+    smollm2             SmolLM2-135M  (fetches config from HF)
+    smollm2-360m        SmolLM2-360M
+    smollm2-1.7b        SmolLM2-1.7B
+
+Flags:
+    --emit              also print the generated PyTorch source
+"""
+import sys
+sys.path.insert(0, "src")
+
+from mdl.ir.shape import infer_shapes
+from mdl.ir.types import TensorType, DType
+from mdl.viz import print_graph
+from mdl.backends.pytorch import emit
+
+LLAMA_INPUTS = {
+    "input_ids":    TensorType(("B", "S"), DType.I64),
+    "position_ids": TensorType(("B", "S"), DType.I64),
+}
+
+MODERNBERT_INPUTS = {
+    "input_ids":               TensorType(("B", "S"), DType.I64),
+    "position_ids":            TensorType(("B", "S"), DType.I64),
+    "full_attention_mask":     TensorType(("B", 1, "S", "S"), DType.F32),
+    "sliding_attention_mask":  TensorType(("B", 1, "S", "S"), DType.F32),
+}
+
+
+def build_graph(model: str):
+    if model in ("modernbert", "modernbert-mlm"):
+        from mdl.models.modernbert import (
+            ModernBertConfig, build_modernbert_base, build_modernbert_for_masked_lm,
+        )
+        cfg = ModernBertConfig()
+        g = build_modernbert_for_masked_lm(cfg) if model == "modernbert-mlm" \
+            else build_modernbert_base(cfg)
+        return g, MODERNBERT_INPUTS
+
+    if model == "llama":
+        from mdl.models.llama import LlamaConfig, build_llama_for_causal_lm
+        cfg = LlamaConfig(
+            num_hidden_layers=2, hidden_size=64,
+            intermediate_size=128, num_attention_heads=4,
+            num_key_value_heads=2, vocab_size=1000,
+        )
+        return build_llama_for_causal_lm(cfg), LLAMA_INPUTS
+
+    if model.startswith("smollm2"):
+        from transformers import AutoConfig
+        from mdl.models.smollm2 import _cfg_from_hf
+        from mdl.models.llama import build_llama_for_causal_lm
+
+        hf_ids = {
+            "smollm2":      "HuggingFaceTB/SmolLM2-135M",
+            "smollm2-360m": "HuggingFaceTB/SmolLM2-360M",
+            "smollm2-1.7b": "HuggingFaceTB/SmolLM2-1.7B",
+        }
+        repo = hf_ids.get(model, "HuggingFaceTB/SmolLM2-135M")
+        print(f"[mdl] fetching config from {repo} ...")
+        hf_cfg = AutoConfig.from_pretrained(repo)
+        cfg = _cfg_from_hf(hf_cfg)
+        return build_llama_for_causal_lm(cfg), LLAMA_INPUTS
+
+    print(f"Unknown model '{model}'. Run with --help for options.")
+    sys.exit(1)
+
+
+args    = sys.argv[1:]
+model   = next((a for a in args if not a.startswith("--")), "modernbert")
+do_emit = "--emit" in args
+
+g, input_shapes = build_graph(model)
+shapes = infer_shapes(g, input_shapes)
+print_graph(g, shapes=shapes)
+
+if do_emit:
+    print("\n" + "─" * 80)
+    print(emit(g, class_name=g.name.replace("-", "_")))

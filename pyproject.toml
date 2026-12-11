@@ -1,0 +1,38 @@
+[project]
+name = "mdl"
+version = "0.1.0"
+description = "A language for defining AI models and compiling them to any framework"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "huggingface-hub",
+    "onnx>=1.21.0",
+    "onnxruntime>=1.24.3",
+    "rich>=15.0.0",
+    "torch",
+    "transformers",
+]
+
+[project.urls]
+Repository = "https://github.com/ghostforkai/mdl"
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-pretty"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mdl"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.3",
+    "pytest-pretty>=1.3.0",
+]

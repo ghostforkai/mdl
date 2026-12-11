@@ -1,0 +1,359 @@
+from __future__ import annotations
+from dataclasses import dataclass
+from typing import Optional
+from .types import TensorType, DType, Dim
+from .graph import Graph, Value
+from . import ops as O
+
+
+@dataclass
+class ShapeError(Exception):
+    op_name: str
+    message: str
+
+    def __str__(self):
+        return f"[{self.op_name}] {self.message}"
+
+
+# ---------------------------------------------------------------------------
+# Symbolic dim unification
+# A "binding" maps symbolic names like "B", "S" to concrete ints.
+# During inference we accumulate bindings and check for contradictions.
+# ---------------------------------------------------------------------------
+
+class Bindings:
+    def __init__(self):
+        self._map: dict[str, int] = {}
+
+    def resolve(self, dim: Dim) -> Dim:
+        if isinstance(dim, int):
+            return dim
+        return self._map.get(dim, dim)
+
+    def unify(self, a: Dim, b: Dim, op_name: str) -> Dim:
+        a, b = self.resolve(a), self.resolve(b)
+        if isinstance(a, int) and isinstance(b, int):
+            if a != b:
+                raise ShapeError(op_name, f"dimension mismatch: {a} != {b}")
+            return a
+        if isinstance(a, int):
+            if isinstance(b, str):
+                self._map[b] = a
+            return a
+        if isinstance(b, int):
+            if isinstance(a, str):
+                self._map[a] = b
+            return b
+        # both symbolic — treat as equal (same name or compatible unknowns)
+        return a
+
+    def resolve_shape(self, shape: tuple[Dim, ...]) -> tuple[Dim, ...]:
+        return tuple(self.resolve(d) for d in shape)
+
+
+# ---------------------------------------------------------------------------
+# Shape inference rules — one function per op type
+# Returns the output TensorType(s) given input TensorType(s).
+# ---------------------------------------------------------------------------
+
+def _infer_subgraph(parent_op, subgraph, seed_types: dict, bindings: Bindings) -> list[TensorType]:
+    """Run shape inference over a subgraph, seeded with parent-scope types.
+    Returns a list of TensorTypes for the subgraph's declared outputs."""
+    from .graph import Graph
+    sub_types = dict(seed_types)
+    # seed any values declared in the subgraph that aren't already typed
+    for name, value in subgraph.values.items():
+        if name not in sub_types:
+            sub_types[name] = TensorType(("?",), DType.F32)  # unknown outer ref
+
+    for op in subgraph.ops:
+        input_types = [sub_types[inp] for inp in op.inputs if inp in sub_types]
+        out_types = _infer(op, input_types, bindings)
+        for name, typ in zip(op.outputs, out_types):
+            sub_types[name] = typ
+
+    return [sub_types[o] for o in subgraph.outputs if o in sub_types]
+
+
+def _infer(op, input_types: list[TensorType], bindings: Bindings) -> list[TensorType]:
+    t = type(op).__name__
+
+    def inputs_check(n: int):
+        if len(input_types) != n:
+            raise ShapeError(op.name, f"expected {n} inputs, got {len(input_types)}")
+
+    # --- Embedding ---
+    if t == "Embedding":
+        inputs_check(1)
+        ids = input_types[0]  # [B, S] int
+        return [TensorType((*ids.shape, op.embedding_dim), DType.F32)]
+
+    # --- Linear ---
+    if t == "Linear":
+        inputs_check(1)
+        x = input_types[0]
+        if isinstance(x.shape[-1], int) and x.shape[-1] != op.in_features:
+            raise ShapeError(op.name, f"in_features mismatch: tensor last dim {x.shape[-1]} != {op.in_features}")
+        return [TensorType((*x.shape[:-1], op.out_features), x.dtype)]
+
+    # --- LayerNorm / RMSNorm ---
+    if t in ("LayerNorm", "RMSNorm"):
+        inputs_check(1)
+        x = input_types[0]
+        last = bindings.resolve(x.shape[-1])
+        if isinstance(last, int) and last != op.normalized_dim:
+            raise ShapeError(op.name, f"normalized_dim mismatch: tensor {last} != {op.normalized_dim}")
+        return [x]
+
+    # --- Dropout ---
+    if t == "Dropout":
+        inputs_check(1)
+        return [input_types[0]]
+
+    # --- Add / Mul ---
+    if t in ("Add", "Mul"):
+        inputs_check(2)
+        a, b = input_types
+        if a.shape != b.shape:
+            raise ShapeError(op.name, f"shape mismatch: {a.shape} vs {b.shape}")
+        return [a]
+
+    # --- GELU / SiLU / Softmax ---
+    if t in ("GELU", "SiLU", "Softmax"):
+        inputs_check(1)
+        return [input_types[0]]
+
+    # --- Reshape ---
+    if t == "Reshape":
+        inputs_check(1)
+        return [TensorType(op.shape, input_types[0].dtype)]
+
+    # --- Transpose ---
+    if t == "Transpose":
+        inputs_check(1)
+        x = input_types[0]
+        shape = list(x.shape)
+        shape[op.dim0], shape[op.dim1] = shape[op.dim1], shape[op.dim0]
+        return [TensorType(tuple(shape), x.dtype)]
+
+    # --- Chunk ---
+    if t == "Chunk":
+        inputs_check(1)
+        x = input_types[0]
+        dim = op.dim if op.dim >= 0 else len(x.shape) + op.dim
+        d = x.shape[dim]
+        if isinstance(d, int):
+            if d % op.chunks != 0:
+                raise ShapeError(op.name, f"dim {d} not divisible by chunks {op.chunks}")
+            chunk_size = d // op.chunks
+        else:
+            chunk_size = f"{d}_chunk"
+        out_shape = (*x.shape[:dim], chunk_size, *x.shape[dim+1:])
+        return [TensorType(out_shape, x.dtype)] * op.chunks
+
+    # --- Unbind ---
+    if t == "Unbind":
+        inputs_check(1)
+        x = input_types[0]
+        dim = op.dim if op.dim >= 0 else len(x.shape) + op.dim
+        out_shape = (*x.shape[:dim], *x.shape[dim+1:])
+        count = len(op.outputs)
+        return [TensorType(out_shape, x.dtype)] * count
+
+    # --- CLSPool ---
+    if t == "CLSPool":
+        inputs_check(1)
+        x = input_types[0]   # [B, S, H]
+        return [TensorType((x.shape[0], x.shape[2]), x.dtype)]
+
+    # --- MaskedMean ---
+    if t == "MaskedMean":
+        inputs_check(2)
+        x = input_types[0]   # [B, S, H]
+        return [TensorType((x.shape[0], x.shape[2]), x.dtype)]
+
+    # --- Gather ---
+    if t == "Gather":
+        inputs_check(2)
+        x, idx = input_types
+        return [TensorType((idx.shape[0], *x.shape[1:]), x.dtype)]
+
+    # --- QKVProject ---
+    if t == "QKVProject":
+        inputs_check(1)
+        x = input_types[0]   # [B, S, hidden] → each of Q,K,V is [B, S, H, D]
+        head_shape = (*x.shape[:-1], op.num_heads, op.head_dim)
+        qkv_type = TensorType(head_shape, x.dtype)
+        return [qkv_type, qkv_type, qkv_type]
+
+    # --- RoPEEmbedding ---
+    if t == "RoPEEmbedding":
+        # inputs: [hidden, position_ids] — we only need position_ids shape for seq_len
+        # outputs: cos [S, head_dim], sin [S, head_dim]
+        pos = input_types[1]   # [B, S] or [S]
+        seq_dim = pos.shape[-1]
+        rope_type = TensorType((seq_dim, op.head_dim), DType.F32)
+        return [rope_type, rope_type]
+
+    # --- ApplyRoPE ---
+    if t == "ApplyRoPE":
+        inputs_check(4)
+        q, k = input_types[0], input_types[1]
+        return [q, k]
+
+    # --- SeparateQKVProject ---
+    if t == "SeparateQKVProject":
+        inputs_check(1)
+        x = input_types[0]   # [B, S, hidden]
+        q_shape  = (*x.shape[:-1], op.num_heads,    op.head_dim)
+        kv_shape = (*x.shape[:-1], op.num_kv_heads, op.head_dim)
+        return [TensorType(q_shape, x.dtype), TensorType(kv_shape, x.dtype), TensorType(kv_shape, x.dtype)]
+
+    # --- GQAAttention ---
+    if t == "GQAAttention":
+        # q: [B, num_heads, S, D]  output: [B, S, num_heads*D]
+        q = input_types[0]
+        batch, h, s, d = q.shape
+        if isinstance(h, int) and isinstance(d, int):
+            out_shape = (batch, s, h * d)
+        else:
+            out_shape = (batch, s, "hidden")
+        return [TensorType(out_shape, q.dtype)]
+
+    # --- CausalMask ---
+    if t == "CausalMask":
+        inputs_check(1)
+        x = input_types[0]   # [B, S, hidden]
+        b, s = x.shape[0], x.shape[1]
+        return [TensorType((b, 1, s, s), DType.F32)]
+
+    # --- FullAttention / SlidingWindowAttention ---
+    if t in ("FullAttention", "SlidingWindowAttention"):
+        # inputs: q [B, H, S, D], k [B, H, S, D], v [B, H, S, D], mask
+        # output: [B, S, H*D] — attention reshapes heads back into hidden dim
+        q = input_types[0]
+        batch, h, s, d = q.shape
+        if isinstance(h, int) and isinstance(d, int):
+            out_shape = (batch, s, h * d)
+        else:
+            out_shape = (batch, s, "hidden")
+        return [TensorType(out_shape, q.dtype)]
+
+    # --- GLULinear ---
+    if t == "GLULinear":
+        inputs_check(1)
+        x = input_types[0]
+        return [TensorType((*x.shape[:-1], op.out_features), x.dtype)]
+
+    # --- If ---
+    if t == "If":
+        # inputs[0] = condition, inputs[1:] = captured outer values
+        # recurse into both branches with parent types available
+        # both branches must produce the same number of outputs
+        branch_input_types = {
+            name: typ
+            for name, typ in zip(op.inputs[1:], input_types[1:])
+        }
+        # merge parent types so branches can reference any parent value
+        true_types  = {**{n: input_types[i] for i, n in enumerate(op.inputs)},
+                       **branch_input_types}
+        false_types = dict(true_types)
+
+        true_out  = _infer_subgraph(op, op.true_branch,  true_types,  bindings)
+        false_out = _infer_subgraph(op, op.false_branch, false_types, bindings)
+
+        if len(true_out) != len(false_out):
+            raise ShapeError(op.name,
+                f"true branch produces {len(true_out)} outputs, "
+                f"false branch produces {len(false_out)}")
+        # use true branch output types (both should match)
+        return true_out
+
+    # --- ForLoop ---
+    if t == "ForLoop":
+        # loop-carried vars keep their types; scan outputs are stacked over iters
+        carried_types = input_types[3:]   # inputs[0:3] = start/stop/step
+        scan_types = []
+        if op.scan_outputs:
+            # infer body to get scan output types
+            body_input_types = {
+                op.body.inputs[0]: TensorType((), DType.I64),  # iter index
+                **{n: t for n, t in zip(op.loop_carried, carried_types)}
+            }
+            body_out = _infer_subgraph(op, op.body, body_input_types, bindings)
+            # body outputs: [*loop_carried_updated, *scan_outputs]
+            scan_types = [
+                TensorType(("N", *bt.shape), bt.dtype)
+                for bt in body_out[len(op.loop_carried):]
+            ]
+        return list(carried_types) + scan_types
+
+    # --- WhileLoop ---
+    if t == "WhileLoop":
+        # loop-carried vars keep their input types
+        return list(input_types[1:])   # inputs[0] = initial condition
+
+    # --- Loss ops ---
+    if t in ("CrossEntropyLoss", "MSELoss", "BCEWithLogitsLoss"):
+        return [TensorType((), DType.F32)]  # scalar
+
+    raise ShapeError(op.name, f"no shape inference rule for op type '{t}'")
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+def infer_shapes(graph: Graph, input_shapes: dict[str, TensorType]) -> dict[str, TensorType]:
+    """
+    Walk the graph and infer a TensorType for every value.
+
+    Args:
+        graph:        the IR graph
+        input_shapes: shapes for the graph's named inputs, e.g.
+                      {"input_ids": TensorType(("B","S"), DType.I64),
+                       "position_ids": TensorType(("B","S"), DType.I64)}
+
+    Returns:
+        dict mapping every value name → TensorType
+
+    Raises:
+        ShapeError on the first mismatch found.
+    """
+    bindings = Bindings()
+    types: dict[str, TensorType] = {}
+
+    # seed with provided input shapes
+    for name, t in input_shapes.items():
+        types[name] = t
+
+    # also seed mask values with a symbolic type so ops that use them don't fail
+    for name, value in graph.values.items():
+        if name not in types:
+            types[name] = TensorType(("B", "S", "S"), DType.F32)  # mask default
+
+    for op in graph.ops:
+        # gather input types
+        input_types = []
+        for inp in op.inputs:
+            if inp not in types:
+                raise ShapeError(op.name, f"input '{inp}' has no known type — "
+                                          f"did you forget to provide it in input_shapes?")
+            input_types.append(types[inp])
+
+        # infer output types
+        out_types = _infer(op, input_types, bindings)
+
+        if len(out_types) != len(op.outputs):
+            raise ShapeError(op.name,
+                f"inference returned {len(out_types)} types for {len(op.outputs)} outputs")
+
+        for name, typ in zip(op.outputs, out_types):
+            types[name] = typ
+
+    # resolve all symbolic dims that were bound
+    resolved = {}
+    for name, typ in types.items():
+        resolved[name] = TensorType(bindings.resolve_shape(typ.shape), typ.dtype)
+
+    return resolved

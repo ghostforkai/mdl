@@ -1,0 +1,321 @@
+from __future__ import annotations
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Optional
+from .types import TensorType, DType, Dim
+
+if TYPE_CHECKING:
+    from .graph import Graph
+
+
+@dataclass
+class Op:
+    """Base class for all IR ops. Every op has named inputs (value refs) and produces named outputs."""
+    name: str                          # unique name within the graph, e.g. "attn_0"
+    inputs: list[str] = field(default_factory=list)   # names of input values
+    outputs: list[str] = field(default_factory=list)  # names of output values
+
+    def op_type(self) -> str:
+        return self.__class__.__name__
+
+
+# ---------------------------------------------------------------------------
+# Tensor ops
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Embedding(Op):
+    vocab_size: int = 0
+    embedding_dim: int = 0
+    padding_idx: Optional[int] = None
+
+
+@dataclass
+class Linear(Op):
+    in_features: int = 0
+    out_features: int = 0
+    bias: bool = True
+
+
+@dataclass
+class LayerNorm(Op):
+    normalized_dim: int = 0
+    eps: float = 1e-5
+    bias: bool = True
+
+
+@dataclass
+class RMSNorm(Op):
+    normalized_dim: int = 0
+    eps: float = 1e-5
+
+
+@dataclass
+class Dropout(Op):
+    p: float = 0.0
+
+
+# ---------------------------------------------------------------------------
+# Shape / indexing ops
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Reshape(Op):
+    # target shape — symbolic dims allowed
+    shape: tuple[Dim, ...] = field(default_factory=tuple)
+
+
+@dataclass
+class Transpose(Op):
+    dim0: int = 0
+    dim1: int = 1
+
+
+@dataclass
+class Chunk(Op):
+    chunks: int = 2
+    dim: int = -1
+
+
+@dataclass
+class Unbind(Op):
+    dim: int = 0
+
+
+@dataclass
+class Gather(Op):
+    """Index select along dim 0 — used for sparse MLM prediction."""
+    dim: int = 0
+
+
+@dataclass
+class CLSPool(Op):
+    """Extract the [CLS] token: output[:, 0]."""
+    pass
+
+
+@dataclass
+class MaskedMean(Op):
+    """Mean pooling over sequence dim with attention mask."""
+    seq_dim: int = 1
+
+
+# ---------------------------------------------------------------------------
+# Elementwise / reduction ops
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Add(Op):
+    pass
+
+
+@dataclass
+class Mul(Op):
+    pass
+
+
+@dataclass
+class GELU(Op):
+    approximate: bool = False
+
+
+@dataclass
+class SiLU(Op):
+    pass
+
+
+@dataclass
+class Softmax(Op):
+    dim: int = -1
+
+
+# ---------------------------------------------------------------------------
+# Attention ops
+# ---------------------------------------------------------------------------
+
+@dataclass
+class RoPEEmbedding(Op):
+    """Compute (cos, sin) position tables for a given layer type."""
+    head_dim: int = 0
+    max_seq_len: int = 8192
+    rope_theta: float = 10000.0
+    rope_type: str = "default"           # "default" | "llama3" | etc.
+    layer_type: str = "full_attention"   # "full_attention" | "sliding_attention"
+
+
+@dataclass
+class ApplyRoPE(Op):
+    """Rotate Q and K tensors by precomputed (cos, sin)."""
+    unsqueeze_dim: int = 1
+
+
+@dataclass
+class QKVProject(Op):
+    """Fused Linear that projects hidden → Q, K, V and splits them."""
+    hidden_size: int = 0
+    num_heads: int = 0
+    head_dim: int = 0
+    bias: bool = False
+
+
+@dataclass
+class FullAttention(Op):
+    num_heads: int = 0
+    head_dim: int = 0
+    dropout: float = 0.0
+    is_causal: bool = False
+    scale: Optional[float] = None
+
+
+@dataclass
+class SlidingWindowAttention(Op):
+    num_heads: int = 0
+    head_dim: int = 0
+    window_size: int = 64
+    dropout: float = 0.0
+    scale: Optional[float] = None
+
+
+@dataclass
+class SeparateQKVProject(Op):
+    """Three separate Linear projections for Q, K, V — used by GQA models.
+
+    Q is projected to num_heads * head_dim.
+    K and V are projected to num_kv_heads * head_dim (smaller for GQA).
+
+    outputs: [q, k, v]
+    """
+    hidden_size: int = 0
+    num_heads: int = 0
+    num_kv_heads: int = 0
+    head_dim: int = 0
+    bias: bool = False
+
+
+@dataclass
+class GQAAttention(Op):
+    """Grouped Query Attention — K/V heads are repeated to match Q heads.
+
+    inputs: [q, k, v, mask]
+    q shape: [B, num_heads, S, head_dim]
+    k shape: [B, num_kv_heads, S, head_dim]
+    v shape: [B, num_kv_heads, S, head_dim]
+    output:  [B, S, num_heads * head_dim]
+    """
+    num_heads: int = 0
+    num_kv_heads: int = 0
+    head_dim: int = 0
+    dropout: float = 0.0
+    is_causal: bool = True
+    scale: Optional[float] = None
+
+
+@dataclass
+class CausalMask(Op):
+    """Generate a causal attention mask for decoder self-attention.
+
+    inputs: [hidden_states]  — used only to read [B, S] shape and device
+    output: additive mask [B, 1, S, S] with -inf above diagonal, 0 on/below
+    """
+    pass
+
+
+# ---------------------------------------------------------------------------
+# MLP ops
+# ---------------------------------------------------------------------------
+
+@dataclass
+class GLULinear(Op):
+    """Linear → chunk(2, dim=-1) → act(left) * right  (GeGLU / SwiGLU)."""
+    in_features: int = 0
+    out_features: int = 0   # size of each half after chunk
+    bias: bool = False
+    activation: str = "gelu"  # "gelu" | "silu"
+
+
+# ---------------------------------------------------------------------------
+# Control flow ops
+# ---------------------------------------------------------------------------
+
+@dataclass
+class If(Op):
+    """
+    Conditional branch.
+
+    inputs[0]  : condition (scalar bool tensor)
+    inputs[1:] : any values from the parent scope that either branch captures
+
+    true_branch / false_branch : sub-Graphs that may reference parent-scope
+        values by name (outer scope capture).  Both branches must define
+        exactly the same output names, which become this op's outputs.
+
+    Shape inference / emitters recurse into the subgraphs.
+    """
+    true_branch: "Graph" = field(default=None)
+    false_branch: "Graph" = field(default=None)
+
+
+@dataclass
+class ForLoop(Op):
+    """
+    Counted for-loop:  for i in range(start, stop, step)
+
+    inputs[0]       : start  (scalar i64)
+    inputs[1]       : stop   (scalar i64)
+    inputs[2]       : step   (scalar i64)
+    inputs[3:]      : initial values of loop-carried variables
+
+    body            : sub-Graph with inputs
+                        [iter_index, *loop_carried_vars]
+                      and outputs
+                        [*loop_carried_vars_updated, *scan_outputs]
+
+    loop_carried    : names of the loop-carried variables (len == len(inputs)-3)
+    scan_outputs    : names of per-iteration outputs that get stacked (may be [])
+
+    This op's outputs = [*loop_carried_vars_final, *scan_outputs_stacked]
+    """
+    body: "Graph" = field(default=None)
+    loop_carried: list[str] = field(default_factory=list)
+    scan_outputs: list[str] = field(default_factory=list)
+
+
+@dataclass
+class WhileLoop(Op):
+    """
+    Condition-driven while-loop:  while cond_fn(state): state = body_fn(state)
+
+    inputs[0]  : initial condition (scalar bool tensor)
+    inputs[1:] : initial values of loop-carried variables
+
+    cond_graph  : sub-Graph that receives [*loop_carried_vars] and outputs
+                  a single bool scalar — re-evaluated each iteration BEFORE body
+    body        : sub-Graph with inputs  [*loop_carried_vars]
+                             and outputs [*loop_carried_vars_updated]
+
+    loop_carried : names of the loop-carried variables
+
+    This op's outputs = [*loop_carried_vars_final]
+    """
+    cond_graph: "Graph" = field(default=None)
+    body: "Graph" = field(default=None)
+    loop_carried: list[str] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Loss ops (training)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CrossEntropyLoss(Op):
+    ignore_index: int = -100
+    label_smoothing: float = 0.0
+
+
+@dataclass
+class MSELoss(Op):
+    reduction: str = "mean"
+
+
+@dataclass
+class BCEWithLogitsLoss(Op):
+    reduction: str = "mean"

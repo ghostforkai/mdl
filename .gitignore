@@ -1,0 +1,23 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.pytest_cache/
+
+# Virtual environments
+.venv
+
+# Local tooling
+.claude/
+
+# Generated outputs (walkthrough, exports)
+out/
+*.onnx
+
+# Scratch C++ experiments and build artifacts
+lib/
+*.gch
+a.out
