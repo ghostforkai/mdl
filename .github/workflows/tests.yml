@@ -14,7 +14,7 @@ jobs:
       # Cache uv's wheel cache, keyed on uv.lock. prune-cache is off because the
       # default CI prune drops pre-built wheels, and torch + its CUDA wheels are
       # ~4 GB we don't want to re-download on every run.
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
