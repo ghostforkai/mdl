@@ -77,24 +77,16 @@ To see the generated PyTorch source, use `mdl.backends.pytorch.emit(graph)`. To 
 
 ## Models
 
-| Model | Builder | With real Hugging Face weights |
+| Model | Builder | Example |
 |---|---|---|
-| Llama (GQA, RoPE, SwiGLU) | `mdl.models.llama` | Logits and gradients match `transformers` (tests, random weights) |
-| SmolLM2 | `mdl.models.smollm2` | Generates text: `scripts/run_smollm2.py`. ONNX matches PyTorch: `scripts/export_smollm2_onnx.py` |
-| SmolLM3 (per-layer NoPE) | `mdl.models.smollm3` | Logits match HF: `scripts/run_smollm3.py` (gated model, needs `huggingface-cli login`) |
-| ModernBERT (global + sliding attention) | `mdl.models.modernbert` | Loads and runs: `scripts/run_modernbert.py` |
+| Llama (GQA, RoPE, SwiGLU) | `mdl.models.llama` | |
+| SmolLM2 | `mdl.models.smollm2` | `scripts/run_smollm2.py`, `scripts/export_smollm2_onnx.py` |
+| SmolLM3 (per-layer NoPE) | `mdl.models.smollm3` | `scripts/run_smollm3.py` |
+| ModernBERT (global + sliding attention) | `mdl.models.modernbert` | `scripts/run_modernbert.py` |
 
-The scripts download real weights from the Hugging Face Hub.
+The example scripts load pretrained weights from the Hugging Face Hub.
 
-The generated PyTorch modules can be trained. Tests compare loss and every gradient with `transformers`' Llama, and also cover bf16/fp16 and dropout.
-
-## Known limitations
-
-- **Tied embeddings aren't shared.** The IR can't express shared weights, so `lm_head` and the embedding are separate parameters. Loading pretrained weights still works, but training unties them.
-- **Initialization** uses PyTorch defaults, not the model's own scheme (for example, Llama's normal(0, 0.02)). This matters when training from scratch.
-- **No padding mask input** on the Llama graphs. Batches must be unpadded or packed.
-- **ONNX:** unused constants are left in the file (onnxruntime warns about them). Only the Llama-family attention path has been checked end to end.
-- **No KV cache:** the graphs are for full-sequence forward passes.
+The generated PyTorch modules support training. Tests check loss and gradients against `transformers`, including bf16/fp16 and dropout.
 
 ## Development
 
