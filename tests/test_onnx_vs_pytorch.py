@@ -74,3 +74,27 @@ def test_load_weights_rejects_mismatches():
         load_onnx_weights(proto, {"nope.weight": np.zeros(3)})
     with pytest.raises(ValueError, match="shape"):
         load_onnx_weights(proto, {"lm_head.weight": np.zeros((3, 3))})
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_save_and_run_from_file(tmp_path, external):
+    import onnx
+    from mdl.backends.onnx import save
+    from mdl.models.llama import LlamaConfig, build_llama_for_causal_lm
+    cfg = LlamaConfig(num_hidden_layers=1, hidden_size=32, intermediate_size=64,
+                      num_attention_heads=2, num_key_value_heads=1, vocab_size=50)
+    graph = build_llama_for_causal_lm(cfg)
+    torch.manual_seed(0)
+    model = mdl_compile(graph, "M")().eval()
+    ids, pos = torch.randint(0, 50, (1, 7)), torch.arange(7)[None]
+    with torch.no_grad():
+        expected = model(ids, pos).numpy()
+    types = {"input_ids": TensorType(("B", "S"), DType.I64), "position_ids": TensorType(("B", "S"), DType.I64)}
+    proto = emit_onnx(graph, types)
+    load_onnx_weights(proto, model.state_dict())
+    written = save(proto, tmp_path / "m.onnx", external_data=external)
+    assert len(written) == (2 if external else 1)
+    onnx.checker.check_model(str(tmp_path / "m.onnx"), full_check=True)
+    sess = ort.InferenceSession(str(tmp_path / "m.onnx"), providers=["CPUExecutionProvider"])
+    got = sess.run(None, {"input_ids": ids.numpy(), "position_ids": pos.numpy()})[0]
+    np.testing.assert_allclose(got, expected, atol=1e-5)

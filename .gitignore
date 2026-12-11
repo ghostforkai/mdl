@@ -16,6 +16,7 @@ wheels/
 # Generated outputs (walkthrough, exports)
 out/
 *.onnx
+*.onnx.data
 
 # Scratch C++ experiments and build artifacts
 lib/

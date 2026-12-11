@@ -90,9 +90,9 @@ uv run python scripts/export_smollm2_onnx.py --html smollm2.html
 | IR | `mdl.ir.ops`, `mdl.ir.graph` | A flat, ordered list of op dataclasses. Values are named edges. `If` / `ForLoop` / `WhileLoop` hold subgraphs. |
 | Shapes | `mdl.ir.shape.infer_shapes` | Propagates symbolic dims (`B`, `S`) through every op and raises `ShapeError` naming the op that doesn't fit. |
 | PyTorch | `mdl.backends.pytorch` | Builds a Python AST: parameters in `__init__`, statements in `forward`. `mdl.runtime.compile` turns it into a live class, and `load_weights` maps a state dict onto it. |
-| ONNX | `mdl.backends.onnx` | Breaks ops down into standard ONNX nodes, or fuses them into ONNX Runtime contrib ops (RoPE + attention → `com.microsoft.GroupQueryAttention`). Removes dead nodes. |
+| ONNX | `mdl.backends.onnx` | Breaks ops down into standard ONNX nodes, or fuses them into ONNX Runtime contrib ops (RoPE + attention → `com.microsoft.GroupQueryAttention`, experts → `com.microsoft.MoE`). Gated DeltaNet uses the standard `LinearAttention` op (opset 27). Removes dead nodes. `save` puts weights over 2 GiB in a sidecar `.data` file. |
 
-**Ops:** Embedding, Linear, LayerNorm, RMSNorm, Dropout, Reshape, Transpose, Chunk, Unbind, Gather, Add, Mul, GELU, SiLU, Softmax, QKV projection (fused and separate), full / sliding-window / grouped-query attention, causal mask, RoPE, GLU, CLS and masked-mean pooling, If / ForLoop / WhileLoop, and cross-entropy / MSE / BCE losses.
+**Ops:** Embedding, Linear, LayerNorm, RMSNorm, Dropout, Reshape, Transpose, Chunk, Unbind, Gather, Add, Mul, GELU, SiLU, Softmax, QKV projection (fused and separate), full / sliding-window / grouped-query attention, causal and padding masks, RoPE (full or partial), GLU, Gated DeltaNet (causal conv, gated delta rule, gated RMSNorm), top-k mixture of experts with load-balancing loss, CLS and masked-mean pooling, If / ForLoop / WhileLoop, and cross-entropy / MSE / BCE losses.
 
 ## Models
 

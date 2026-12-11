@@ -884,6 +884,43 @@ def _lower_op(op, ctx: _Ctx) -> None:
 # Public API
 # ---------------------------------------------------------------------------
 
+# protobuf refuses to serialise a message of 2 GiB or more
+_PROTOBUF_LIMIT = 2**31 - 1
+
+
+def initializer_bytes(proto: onnx.ModelProto) -> int:
+    """Total size of the model's initializers held inside the proto."""
+    return sum(len(t.raw_data) for t in proto.graph.initializer)
+
+
+def save(proto: onnx.ModelProto, path, *, external_data: Optional[bool] = None) -> list[str]:
+    """Save a model; returns the paths written.
+
+    Weights go to a single sidecar file `<name>.data` next to the model when
+    external_data is True, or by default when they would push the model past
+    protobuf's 2 GiB limit. Such a model must then be loaded by path, e.g.
+    `onnxruntime.InferenceSession(str(path))` or `onnx.checker.check_model(str(path))`,
+    with the data file beside it.
+
+    Saving with external data moves the tensors out of `proto`: emit again
+    rather than reuse it.
+    """
+    from pathlib import Path
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if external_data is None:
+        external_data = initializer_bytes(proto) > _PROTOBUF_LIMIT - 64 * 2**20
+    if not external_data:
+        onnx.save_model(proto, str(path))
+        return [str(path)]
+    data = path.with_name(path.name + ".data")
+    if data.exists():
+        data.unlink()   # onnx appends to an existing data file
+    onnx.save_model(proto, str(path), save_as_external_data=True, all_tensors_to_one_file=True,
+                    location=data.name, size_threshold=1024)
+    return [str(path), str(data)]
+
+
 def load_weights(proto: onnx.ModelProto, weights: dict, *, strict: bool = True) -> int:
     """Copy parameters into the model's initializers, in place. Returns how many were set.
 
