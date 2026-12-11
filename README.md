@@ -10,7 +10,15 @@ GraphBuilder (Python DSL) ──► IR graph ──► shape inference ──┬
                                                              └──► ONNX     (ModelProto, runs on onnxruntime)
 ```
 
-## Quickstart
+## Install
+
+```bash
+pip install mdlang
+```
+
+The package installs as `mdlang` and you import it as `mdl`. Requires Python 3.11+.
+
+## Development setup
 
 Requires [uv](https://docs.astral.sh/uv/).
 
