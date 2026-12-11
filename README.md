@@ -103,10 +103,11 @@ uv run python scripts/export_smollm2_onnx.py --html smollm2.html
 | SmolLM3 (per-layer NoPE) | `mdl.models.smollm3` | `scripts/run_smollm3.py` |
 | ModernBERT (global + sliding attention) | `mdl.models.modernbert` | `scripts/run_modernbert.py` |
 | Qwen3.5, dense text (Gated DeltaNet + gated attention) | `mdl.models.qwen3_5` | |
+| Qwen3.5-MoE, text (routed + shared experts) | `mdl.models.qwen3_5` | |
 
 The example scripts load pretrained weights from the Hugging Face Hub.
 
-The generated PyTorch modules support training. Tests check loss and gradients against `transformers`, including bf16/fp16 and dropout.
+The generated PyTorch modules support training. Tests check loss and gradients against `transformers`, including bf16/fp16 and dropout. MoE models also output the load-balancing loss, and `mdl.models.qwen3_5.causal_lm_loss` combines it with cross-entropy, taking padding into account.
 
 ## Development
 

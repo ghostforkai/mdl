@@ -112,11 +112,63 @@ def _infer(op, input_types: list[TensorType], bindings: Bindings) -> list[Tensor
 
     # --- Add / Mul ---
     if t in ("Add", "Mul"):
+        # numpy-style broadcasting; a symbolic dim only matches itself or 1
         inputs_check(2)
         a, b = input_types
-        if a.shape != b.shape:
-            raise ShapeError(op.name, f"shape mismatch: {a.shape} vs {b.shape}")
-        return [a]
+        if a.shape == b.shape:
+            return [a]
+        n = max(len(a.shape), len(b.shape))
+        pa = (1,) * (n - len(a.shape)) + tuple(a.shape)
+        pb = (1,) * (n - len(b.shape)) + tuple(b.shape)
+        out = []
+        for da, db in zip(pa, pb):
+            ra, rb = bindings.resolve(da), bindings.resolve(db)
+            if ra == rb or rb == 1:
+                out.append(da)
+            elif ra == 1:
+                out.append(db)
+            else:
+                raise ShapeError(op.name, f"shape mismatch: {a.shape} vs {b.shape}")
+        return [TensorType(tuple(out), a.dtype)]
+
+    # --- SparseMoE ---
+    if t == "SparseMoE":
+        inputs_check(1)
+        x = input_types[0]
+        h = bindings.resolve(x.shape[-1])
+        if isinstance(h, int) and h != op.hidden_size:
+            raise ShapeError(op.name, f"hidden_size mismatch: tensor {h} != {op.hidden_size}")
+        if not 0 < op.top_k <= op.num_experts:
+            raise ShapeError(op.name, f"top_k {op.top_k} must be in 1..num_experts ({op.num_experts})")
+        return [x, TensorType((*x.shape[:-1], op.num_experts), DType.F32)]
+
+    # --- LoadBalancingLoss ---
+    if t == "LoadBalancingLoss":
+        logits = input_types[:-1] if op.masked else input_types
+        if not logits:
+            raise ShapeError(op.name, "needs the router logits of at least one layer")
+        for x in logits:
+            e = bindings.resolve(x.shape[-1])
+            if isinstance(e, int) and e != op.num_experts:
+                raise ShapeError(op.name, f"router logits have {e} experts, expected {op.num_experts}")
+        if op.masked and len(input_types[-1].shape) != 2:
+            raise ShapeError(op.name, f"attention_mask must be [B, S], got {input_types[-1].shape}")
+        return [TensorType((), DType.F32)]
+
+    # --- PaddingMask / MaskPadding ---
+    if t == "PaddingMask":
+        inputs_check(1)
+        m = input_types[0]
+        if len(m.shape) != 2:
+            raise ShapeError(op.name, f"attention_mask must be [B, S], got {m.shape}")
+        return [TensorType((m.shape[0], 1, 1, m.shape[1]), DType.BOOL)]
+
+    if t == "MaskPadding":
+        inputs_check(2)
+        x, m = input_types
+        if len(m.shape) != 2 or tuple(x.shape[:2]) != tuple(m.shape):
+            raise ShapeError(op.name, f"attention_mask {m.shape} doesn't match the leading dims of {x.shape}")
+        return [x]
 
     # --- GELU / SiLU / Softmax / Sigmoid / L2Norm ---
     if t in ("GELU", "SiLU", "Softmax", "Sigmoid", "L2Norm"):

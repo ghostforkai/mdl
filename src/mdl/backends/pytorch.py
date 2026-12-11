@@ -74,7 +74,7 @@ def _bool(v: bool) -> ast.Constant:
 _PARAMETERIZED = {
     "Embedding", "Linear", "LayerNorm", "RMSNorm",
     "QKVProject", "GLULinear", "SeparateQKVProject",
-    "CausalConv1d", "DeltaGates", "GatedRMSNorm",
+    "CausalConv1d", "DeltaGates", "GatedRMSNorm", "SparseMoE",
 }
 
 
@@ -122,6 +122,11 @@ def _init_stmt(op) -> Optional[ast.Assign]:
 
     if t == "DeltaGates":
         return _self_assign(op.name, _call(_name("_DeltaGates"), _const(op.num_heads)))
+
+    if t == "SparseMoE":
+        return _self_assign(op.name, _call(
+            _name("_SparseMoE"), _const(op.hidden_size), _const(op.intermediate_size),
+            _const(op.num_experts), _const(op.top_k), init_std=_const(op.init_std)))
 
     if t == "GatedRMSNorm":
         return _self_assign(op.name, _call(
@@ -305,6 +310,24 @@ def _op_stmts(op, ctx: dict) -> list[ast.stmt]:
 
     if t == "GatedRMSNorm":
         return assign(_call(_self_attr(op.name), _name(ins[0]), _name(ins[1])))
+
+    # --- Mixture of experts / padding ---
+    if t == "SparseMoE":
+        return assign(_call(_self_attr(op.name), _name(ins[0])))
+
+    if t == "LoadBalancingLoss":
+        logits = ins[:-1] if op.masked else ins
+        kw = dict(num_experts=_const(op.num_experts), top_k=_const(op.top_k))
+        if op.masked:
+            kw["attention_mask"] = _name(ins[-1])
+        return assign(_call(_name("_load_balancing_loss"),
+                            ast.List(elts=[_name(x) for x in logits], ctx=ast.Load()), **kw))
+
+    if t == "PaddingMask":
+        return assign(_call(_name("_padding_mask"), _name(ins[0])))
+
+    if t == "MaskPadding":
+        return assign(_call(_name("_mask_padding"), _name(ins[0]), _name(ins[1])))
 
     # --- Dropout ---
     if t == "Dropout":
@@ -572,7 +595,10 @@ _ROPE_HELPER = textwrap.dedent("""
         # merge a causal triangle into an arbitrary (bool or additive) attention mask
         causal = torch.ones(q.size(-2), k.size(-2), dtype=torch.bool, device=q.device).tril()
         if mask.dtype == torch.bool:
-            return mask & causal
+            mask = mask & causal
+            # a query that may see no key at all (e.g. left padding) would give NaN;
+            # let it see itself; it is padding, so nothing else reads its output
+            return mask | (~mask.any(-1, keepdim=True) & torch.eye(*causal.shape, dtype=torch.bool, device=q.device))
         return mask.masked_fill(~causal, float("-inf"))
 """).strip()
 
@@ -611,7 +637,7 @@ _LINEAR_ATTENTION_HELPER = textwrap.dedent("""
         # g = -exp(A_log) * softplus(a + dt_bias) (log-space decay), beta = sigmoid(b)
         def __init__(self, num_heads):
             super().__init__()
-            self.A_log = nn.Parameter(torch.log(torch.empty(num_heads).uniform_(1, 16)))
+            self.A_log = nn.Parameter(torch.empty(num_heads).uniform_(0, 16).log())
             self.dt_bias = nn.Parameter(torch.ones(num_heads))
 
         def forward(self, a, b):
@@ -663,6 +689,58 @@ _LINEAR_ATTENTION_HELPER = textwrap.dedent("""
 """).strip()
 
 _LINEAR_ATTENTION_OPS = {"L2Norm", "CausalConv1d", "DeltaGates", "GatedDeltaRule", "GatedRMSNorm"}
+
+_MOE_HELPER = textwrap.dedent("""
+    class _SparseMoE(nn.Module):
+        # Top-k routed SwiGLU experts; the expert loop follows Hugging Face
+        # transformers' Qwen3-MoE experts (Apache-2.0)
+        def __init__(self, hidden, inter, num_experts, top_k, init_std=0.02):
+            super().__init__()
+            self.top_k = top_k
+            self.router_weight = nn.Parameter(torch.empty(num_experts, hidden).normal_(0, init_std))
+            self.gate_up_proj = nn.Parameter(torch.empty(num_experts, 2 * inter, hidden).normal_(0, init_std))
+            self.down_proj = nn.Parameter(torch.empty(num_experts, hidden, inter).normal_(0, init_std))
+
+        def forward(self, x):
+            shape = x.shape
+            x = x.reshape(-1, shape[-1])
+            logits = F.linear(x, self.router_weight)
+            probs = logits.softmax(-1, dtype=torch.float)
+            weights, experts = probs.topk(self.top_k, dim=-1)
+            weights = (weights / weights.sum(-1, keepdim=True)).to(logits.dtype)
+            out = torch.zeros_like(x)
+            for e in torch.unique(experts).tolist():
+                token, slot = torch.where(experts == e)
+                gate, up = F.linear(x[token], self.gate_up_proj[e]).chunk(2, dim=-1)
+                h = F.linear(F.silu(gate) * up, self.down_proj[e]) * weights[token, slot, None]
+                out.index_add_(0, token, h.to(out.dtype))
+            return out.reshape(shape), logits.reshape(*shape[:-1], -1)
+
+    def _load_balancing_loss(router_logits, num_experts, top_k, attention_mask=None):
+        # Switch Transformer auxiliary loss, as in Hugging Face transformers'
+        # load_balancing_loss_func: over all layers' tokens, E * sum_e(f_e * P_e)
+        logits = torch.cat([x.reshape(-1, num_experts) for x in router_logits], dim=0)
+        probs = logits.float().softmax(-1)
+        _, selected = probs.topk(top_k, dim=-1)
+        expert_mask = F.one_hot(selected, num_experts).float()        # [tokens, k, E]
+        if attention_mask is None:
+            tokens_per_expert = expert_mask.mean(0)
+            prob_per_expert = probs.mean(0)
+        else:
+            m = attention_mask.reshape(-1).float().repeat(len(router_logits))
+            tokens_per_expert = (expert_mask * m[:, None, None]).sum(0) / m.sum()
+            prob_per_expert = (probs * m[:, None]).sum(0) / m.sum()
+        return (tokens_per_expert * prob_per_expert.unsqueeze(0)).sum() * num_experts
+""").strip()
+
+_PADDING_HELPER = textwrap.dedent("""
+    def _padding_mask(attention_mask):
+        # [B, S] (1 = token) → boolean [B, 1, 1, S], True where a key may be attended
+        return attention_mask.bool()[:, None, None, :]
+
+    def _mask_padding(x, attention_mask):
+        return (x * attention_mask[:, :, None]).to(x.dtype)
+""").strip()
 
 
 def _op_types(graph: Graph) -> set[str]:
@@ -790,6 +868,11 @@ def emit(graph: Graph, *, class_name: Optional[str] = None) -> str:
     """)
 
     helpers = [_ROPE_HELPER]
-    if _op_types(graph) & (_LINEAR_ATTENTION_OPS | {"RMSNormUnitOffset"}):
+    types = _op_types(graph)
+    if types & (_LINEAR_ATTENTION_OPS | {"RMSNormUnitOffset"}):
         helpers.append(_LINEAR_ATTENTION_HELPER)
+    if types & {"SparseMoE", "LoadBalancingLoss"}:
+        helpers.append(_MOE_HELPER)
+    if types & {"PaddingMask", "MaskPadding"}:
+        helpers.append(_PADDING_HELPER)
     return imports + "\n\n" + "\n\n\n".join(helpers) + "\n\n\n" + ast.unparse(module) + "\n"

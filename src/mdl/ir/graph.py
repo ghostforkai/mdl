@@ -179,6 +179,44 @@ class GraphBuilder:
         ))
         return out
 
+    def sparse_moe(self, input: str, *, hidden_size: int, intermediate_size: int,
+                   num_experts: int, top_k: int, init_std: float = 0.02,
+                   name: Optional[str] = None) -> tuple[str, str]:
+        """Returns (output, router_logits)."""
+        from .ops import SparseMoE
+        base = name or self._uid("moe")
+        out, logits = base, f"{base}_router_logits"
+        self.graph.add_op(SparseMoE(
+            name=base, inputs=[input], outputs=[out, logits],
+            hidden_size=hidden_size, intermediate_size=intermediate_size,
+            num_experts=num_experts, top_k=top_k, init_std=init_std,
+        ))
+        return out, logits
+
+    def load_balancing_loss(self, router_logits: list[str], *, num_experts: int, top_k: int,
+                            attention_mask: Optional[str] = None,
+                            name: Optional[str] = None) -> str:
+        from .ops import LoadBalancingLoss
+        out = name or self._uid("aux_loss")
+        inputs = list(router_logits) + ([attention_mask] if attention_mask else [])
+        self.graph.add_op(LoadBalancingLoss(
+            name=out, inputs=inputs, outputs=[out],
+            num_experts=num_experts, top_k=top_k, masked=attention_mask is not None,
+        ))
+        return out
+
+    def padding_mask(self, attention_mask: str, *, name: Optional[str] = None) -> str:
+        from .ops import PaddingMask
+        out = name or self._uid("padding_mask")
+        self.graph.add_op(PaddingMask(name=out, inputs=[attention_mask], outputs=[out]))
+        return out
+
+    def mask_padding(self, input: str, attention_mask: str, *, name: Optional[str] = None) -> str:
+        from .ops import MaskPadding
+        out = name or self._uid("mask_padding")
+        self.graph.add_op(MaskPadding(name=out, inputs=[input, attention_mask], outputs=[out]))
+        return out
+
     def gated_rms_norm(self, x: str, z: str, *, normalized_dim: int, eps: float = 1e-6,
                        name: Optional[str] = None) -> str:
         from .ops import GatedRMSNorm

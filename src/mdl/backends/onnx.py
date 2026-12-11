@@ -90,6 +90,8 @@ class _Ctx:
         # RotaryEmbedding + Attention ops instead, on [B, H, S, D] tensors.
         self.std_attention: set[str] = set()
         self.std_rope_outputs: set[str] = set()
+        # values produced by CausalMask ops
+        self.causal_masks: set[str] = set()
 
     def fresh(self, prefix: str) -> str:
         n = self._counter.get(prefix, 0)
@@ -275,6 +277,102 @@ def _lower_op(op, ctx: _Ctx) -> None:
                  scale=float(op.k_head_dim ** -0.5))
         ctx.node("Reshape", [out3, ctx.const_1d(f"{op.name}_heads", [0, 0, op.num_v_heads, op.v_head_dim], np.int64)],
                  outs, name=f"{op.name}_heads")
+        return
+
+    # --- Mixture of experts ---
+    if t == "SparseMoE":
+        # router MatMul + com.microsoft.MoE (softmax → top-k → renormalise → SwiGLU experts).
+        # The CPU kernel wants each expert's gate/up rows interleaved (g0, u0, g1, u1, ...);
+        # the weight is kept in the transformers [gate | up] layout and reordered in-graph.
+        x = ins[0]
+        y, logits = outs
+        E, I, H = op.num_experts, op.intermediate_size, op.hidden_size
+        router, gate_up, down = (f"{op.name}.{p}" for p in ("router_weight", "gate_up_proj", "down_proj"))
+        ctx.const_tensor(router, np.zeros((E, H), dtype=np.float32))
+        ctx.const_tensor(gate_up, np.zeros((E, 2 * I, H), dtype=np.float32))
+        ctx.const_tensor(down, np.zeros((E, H, I), dtype=np.float32))
+
+        router_t = ctx.fresh(f"{op.name}_router_t")
+        ctx.node("Transpose", [router], [router_t], name=f"{op.name}_router_t", perm=[1, 0])
+        ctx.node("MatMul", [x, router_t], [logits], name=f"{op.name}_router")
+
+        split4, inter4, fc1 = (ctx.fresh(f"{op.name}_{s}") for s in ("gu4", "gu_il", "fc1"))
+        ctx.node("Reshape", [gate_up, ctx.const_1d(f"{op.name}_gu4", [E, 2, I, H], np.int64)], [split4],
+                 name=f"{op.name}_gu4")
+        ctx.node("Transpose", [split4], [inter4], name=f"{op.name}_gu_il", perm=[0, 2, 1, 3])
+        ctx.node("Reshape", [inter4, ctx.const_1d(f"{op.name}_fc1_shape", [E, 2 * I, H], np.int64)], [fc1],
+                 name=f"{op.name}_fc1")
+
+        x2d, logits2d, y2d, x_shape = (ctx.fresh(f"{op.name}_{s}") for s in ("x2d", "logits2d", "y2d", "xshape"))
+        ctx.node("Reshape", [x, ctx.const_1d(f"{op.name}_x2d", [-1, H], np.int64)], [x2d], name=f"{op.name}_x2d")
+        ctx.node("Reshape", [logits, ctx.const_1d(f"{op.name}_l2d", [-1, E], np.int64)], [logits2d],
+                 name=f"{op.name}_logits2d")
+        ctx.node("MoE", [x2d, logits2d, fc1, "", down], [y2d], name=op.name, domain="com.microsoft",
+                 k=op.top_k, activation_type="swiglu", swiglu_fusion=1, activation_alpha=1.0,
+                 activation_beta=0.0, normalize_routing_weights=1)
+        ctx.node("Shape", [x], [x_shape], name=f"{op.name}_xshape")
+        ctx.node("Reshape", [y2d, x_shape], [y], name=f"{op.name}_out")
+        return
+
+    if t == "LoadBalancingLoss":
+        E = op.num_experts
+        layers = ins[:-1] if op.masked else ins
+        flat = []
+        for i, l in enumerate(layers):
+            f = ctx.fresh(f"{op.name}_l{i}")
+            ctx.node("Reshape", [l, ctx.const_1d(f"{op.name}_2d", [-1, E], np.int64)], [f], name=f"{op.name}_l{i}")
+            flat.append(f)
+        cat, probs, top_v, top_i, onehot = (ctx.fresh(f"{op.name}_{s}") for s in ("cat", "probs", "topv", "topi", "onehot"))
+        ctx.node("Concat", flat, [cat], name=f"{op.name}_cat", axis=0)
+        ctx.node("Softmax", [cat], [probs], name=f"{op.name}_softmax", axis=-1)
+        ctx.node("TopK", [probs, ctx.const_1d(f"{op.name}_k", [op.top_k], np.int64)], [top_v, top_i],
+                 name=f"{op.name}_topk", axis=-1)
+        ctx.node("OneHot", [top_i, ctx.const_1d(f"{op.name}_depth", [E], np.int64),
+                            ctx.const_1d(f"{op.name}_onoff", [0.0, 1.0], np.float32)], [onehot],
+                 name=f"{op.name}_onehot", axis=-1)                       # [N, k, E]
+        ax0 = ctx.const_1d(f"{op.name}_ax0", [0], np.int64)
+        tokens, prob_e = ctx.fresh(f"{op.name}_tokens"), ctx.fresh(f"{op.name}_prob_e")
+        if op.masked:
+            m_flat, m_f, m_rep, m3, m2, total = (ctx.fresh(f"{op.name}_{s}") for s in ("mflat", "mf", "mrep", "m3", "m2", "total"))
+            ctx.node("Reshape", [ins[-1], ctx.const_1d(f"{op.name}_mflat", [-1], np.int64)], [m_flat], name=f"{op.name}_mflat")
+            ctx.node("Cast", [m_flat], [m_f], name=f"{op.name}_mf", to=TensorProto.FLOAT)
+            ctx.node("Tile", [m_f, ctx.const_1d(f"{op.name}_reps", [len(layers)], np.int64)], [m_rep], name=f"{op.name}_mrep")
+            ctx.node("Unsqueeze", [m_rep, ctx.const_1d(f"{op.name}_ax12", [1, 2], np.int64)], [m3], name=f"{op.name}_m3")
+            ctx.node("Unsqueeze", [m_rep, ctx.const_1d(f"{op.name}_ax1", [1], np.int64)], [m2], name=f"{op.name}_m2")
+            ctx.node("ReduceSum", [m_rep], [total], name=f"{op.name}_total", keepdims=0)
+            w_oh, w_p, s_oh, s_p = (ctx.fresh(f"{op.name}_{s}") for s in ("woh", "wp", "soh", "sp"))
+            ctx.node("Mul", [onehot, m3], [w_oh], name=f"{op.name}_woh")
+            ctx.node("Mul", [probs, m2], [w_p], name=f"{op.name}_wp")
+            ctx.node("ReduceSum", [w_oh, ax0], [s_oh], name=f"{op.name}_soh", keepdims=0)
+            ctx.node("ReduceSum", [w_p, ax0], [s_p], name=f"{op.name}_sp", keepdims=0)
+            ctx.node("Div", [s_oh, total], [tokens], name=f"{op.name}_tokens")
+            ctx.node("Div", [s_p, total], [prob_e], name=f"{op.name}_prob_e")
+        else:
+            ctx.node("ReduceMean", [onehot, ax0], [tokens], name=f"{op.name}_tokens", keepdims=0)   # [k, E]
+            ctx.node("ReduceMean", [probs, ax0], [prob_e], name=f"{op.name}_prob_e", keepdims=0)    # [E]
+        prod, total_sum = ctx.fresh(f"{op.name}_prod"), ctx.fresh(f"{op.name}_sum")
+        ctx.node("Mul", [tokens, prob_e], [prod], name=f"{op.name}_prod")
+        ctx.node("ReduceSum", [prod], [total_sum], name=f"{op.name}_sum", keepdims=0)
+        ctx.node("Mul", [total_sum, ctx.const_scalar(f"{op.name}_E", float(E), np.float32)], outs, name=op.name)
+        return
+
+    # --- Padding ---
+    if t == "PaddingMask":
+        # additive float mask [B, 1, 1, S]: 0 for tokens, float32 min for padding
+        # (finite, so a query that can see only padding still gets finite scores)
+        m_f, inv, add = (ctx.fresh(f"{op.name}_{s}") for s in ("mf", "inv", "add"))
+        ctx.node("Cast", [ins[0]], [m_f], name=f"{op.name}_cast", to=TensorProto.FLOAT)
+        ctx.node("Sub", [ctx.const_scalar(f"{op.name}_one", 1.0, np.float32), m_f], [inv], name=f"{op.name}_inv")
+        ctx.node("Mul", [inv, ctx.const_scalar(f"{op.name}_min", np.finfo(np.float32).min, np.float32)], [add],
+                 name=f"{op.name}_scale")
+        ctx.node("Unsqueeze", [add, ctx.const_1d(f"{op.name}_axes", [1, 2], np.int64)], outs, name=op.name)
+        return
+
+    if t == "MaskPadding":
+        m_f, m3 = ctx.fresh(f"{op.name}_mf"), ctx.fresh(f"{op.name}_m3")
+        ctx.node("Cast", [ins[1]], [m_f], name=f"{op.name}_cast", to=TensorProto.FLOAT)
+        ctx.node("Unsqueeze", [m_f, ctx.const_1d(f"{op.name}_axes", [-1], np.int64)], [m3], name=f"{op.name}_unsq")
+        ctx.node("Mul", [ins[0], m3], outs, name=op.name)
         return
 
     if t == "GatedRMSNorm":
@@ -563,10 +661,13 @@ def _lower_op(op, ctx: _Ctx) -> None:
     # --- GQAAttention ---
     if t == "GQAAttention" and op.name in ctx.std_attention:
         # Standard Attention (opset 23): 4D [B, H, S, D] inputs, GQA by head count
-        q, k, v, _mask = ins
+        q, k, v, mask = ins
         scale = op.scale if op.scale is not None else op.head_dim ** -0.5
         attn, attn_t = ctx.fresh(f"{op.name}_bhsd"), ctx.fresh(f"{op.name}_bshd")
-        ctx.node("Attention", [q, k, v], [attn], name=op.name,
+        # the graph's own CausalMask is redundant with is_causal; any other mask
+        # (e.g. padding) is added to the scores, with the causal triangle on top
+        attn_inputs = [q, k, v] if mask in ctx.causal_masks else [q, k, v, mask]
+        ctx.node("Attention", attn_inputs, [attn], name=op.name,
                  is_causal=int(op.is_causal), scale=float(scale))
         ctx.node("Transpose", [attn], [attn_t], name=f"{op.name}_t", perm=[0, 2, 1, 3])
         ctx.node("Reshape", [attn_t, ctx.const_1d(f"{op.name}_flat", [0, 0, -1], np.int64)], outs,
@@ -838,10 +939,17 @@ def emit(
     # Pre-scan: find ApplyRoPE outputs that feed directly into GQAAttention.
     # Those get the fused do_rotary=1 treatment; all others emit primitive nodes.
     producers = {out: op for op in graph.ops for out in op.outputs}
+    ctx.causal_masks = {out for op in graph.ops if type(op).__name__ == "CausalMask" for out in op.outputs}
     for op in graph.ops:
         if type(op).__name__ != "GQAAttention":
             continue
         rope = producers.get(op.inputs[0])
+        if op.inputs[3] not in ctx.causal_masks:
+            # contrib GroupQueryAttention takes no arbitrary mask: standard Attention does
+            ctx.std_attention.add(op.name)
+            if type(rope).__name__ == "ApplyRoPE":
+                ctx.std_rope_outputs.update(rope.outputs)
+            continue
         if type(rope).__name__ == "ApplyRoPE":
             rope_dim = producers[rope.inputs[2]].head_dim   # the RoPEEmbedding's rotated width
             # contrib GroupQueryAttention rotates all of each head, or a prefix whose
