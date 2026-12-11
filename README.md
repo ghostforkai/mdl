@@ -63,6 +63,25 @@ onnx.save(emit_onnx(graph, inputs), "tiny_mlp.onnx")
 
 To see the generated PyTorch source, use `mdl.backends.pytorch.emit(graph)`. To print any built-in model's graph with shapes, run `uv run python scripts/inspect_graph.py llama --emit`.
 
+## Viewing a model
+
+`mdl.viewer` writes a single self-contained HTML page showing the IR graph next to every stage of compilation. Click an op to see the line of model code that created it, its inferred shapes, and everything each backend turned it into. If shape inference or a backend fails, the page still opens, and the failing op is highlighted.
+
+```python
+from mdl.viewer import save_html
+
+save_html(graph, inputs, "tiny_mlp.html")
+```
+
+![The viewer: the IR graph on the left, the selected op's generated PyTorch code on the right](https://raw.githubusercontent.com/ghostforkai/mdl/main/docs/viewer.png)
+
+The scripts can write one too:
+
+```bash
+uv run python scripts/inspect_graph.py llama --html          # → out/llama.html
+uv run python scripts/export_smollm2_onnx.py --html smollm2.html
+```
+
 ## How it works
 
 | Layer | Where | What it does |

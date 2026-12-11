@@ -3,7 +3,7 @@ Export SmolLM2-135M to ONNX, load real HF weights, run through ORT,
 and compare output against the PyTorch backend.
 
 Usage:
-    uv run python scripts/export_smollm2_onnx.py [--out /tmp/smollm2.onnx]
+    uv run python scripts/export_smollm2_onnx.py [--out /tmp/smollm2.onnx] [--html smollm2.html]
 
 Produces a .onnx file you can inspect with Netron: https://netron.app
 """
@@ -21,7 +21,7 @@ from mdl.models.smollm2 import _cfg_from_hf, _weight_mapping
 from mdl.models.llama import build_llama_for_causal_lm
 from mdl.backends.onnx import emit as onnx_emit
 from mdl.backends.pytorch import emit as pt_emit
-from mdl.runtime import compile as mdl_compile, load_weights
+from mdl.runtime import load_weights
 from mdl.ir.types import TensorType, DType
 
 MODEL_ID = "HuggingFaceTB/SmolLM2-135M"
@@ -59,6 +59,8 @@ def inject_weights(proto: onnx.ModelProto, hf_sd: dict, mapping: dict) -> int:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", default="smollm2.onnx")
+    parser.add_argument("--html", metavar="PATH",
+                        help="also write an interactive viewer of the graph and its PyTorch/ONNX lowering")
     args = parser.parse_args()
 
     # --- 1. Build IR graph ---------------------------------------------------
@@ -86,7 +88,7 @@ def main():
     onnx.save(proto, args.out)
     size_mb = __import__("os").path.getsize(args.out) / 1e6
     print(f"\nSaved: {args.out}  ({size_mb:.1f} MB)")
-    print(f"  → Inspect in Netron: https://netron.app  (drag & drop)")
+    print("  → Inspect in Netron: https://netron.app  (drag & drop)")
 
     # --- 5. ORT inference ----------------------------------------------------
     print("\nRunning ORT inference ...")
@@ -125,6 +127,15 @@ def main():
         print("\n[WARN] outputs differ — check weight injection or op lowering")
         top = np.unravel_index(diff.argmax(), diff.shape)
         print(f"  worst @ {top}: ORT={ort_out[top]:.4f}  PT={pt_out[top]:.4f}")
+
+    # --- 7. Optional viewer --------------------------------------------------
+    if args.html:
+        from mdl.viewer import save_html
+        result = f"ORT vs PyTorch on real weights: max diff {diff.max():.2e}"
+        path = save_html(graph, SYMBOLIC_INPUTS, args.html, backends=("pytorch", "onnx"),
+                         subtitle=f"{MODEL_ID} · {cfg.num_hidden_layers} layers",
+                         notes={"onnx": result, "pytorch": result})
+        print(f"\nViewer: {path}")
 
 
 if __name__ == "__main__":

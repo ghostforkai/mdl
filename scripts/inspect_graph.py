@@ -14,6 +14,7 @@ Models:
 
 Flags:
     --emit              also print the generated PyTorch source
+    --html [PATH]       write an interactive viewer (default: out/<model>.html)
 """
 import sys
 sys.path.insert(0, "src")
@@ -76,8 +77,14 @@ def build_graph(model: str):
 
 
 args    = sys.argv[1:]
-model   = next((a for a in args if not a.startswith("--")), "modernbert")
+model   = next((a for i, a in enumerate(args)
+                if not a.startswith("--") and (i == 0 or args[i - 1] != "--html")), "modernbert")
 do_emit = "--emit" in args
+html_path = None
+if "--html" in args:
+    i = args.index("--html")
+    nxt = args[i + 1] if i + 1 < len(args) else None
+    html_path = nxt if nxt and not nxt.startswith("--") and nxt != model else f"out/{model}.html"
 
 g, input_shapes = build_graph(model)
 shapes = infer_shapes(g, input_shapes)
@@ -86,3 +93,7 @@ print_graph(g, shapes=shapes)
 if do_emit:
     print("\n" + "─" * 80)
     print(emit(g, class_name=g.name.replace("-", "_")))
+
+if html_path:
+    from mdl.viewer import save_html
+    print(f"\nViewer: {save_html(g, input_shapes, html_path)}")

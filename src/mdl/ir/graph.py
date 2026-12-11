@@ -1,8 +1,24 @@
 from __future__ import annotations
+import os
+import sys
 from dataclasses import dataclass, field
 from typing import Optional
 from .types import TensorType, DType, Dim
 from .ops import Op
+
+
+_IR_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _caller_outside_ir() -> Optional[tuple[str, int]]:
+    """File and line of the nearest caller outside mdl/ir: the model code that added an op."""
+    frame = sys._getframe(2)
+    while frame is not None:
+        filename = frame.f_code.co_filename
+        if os.path.dirname(os.path.abspath(filename)) != _IR_DIR:
+            return filename, frame.f_lineno
+        frame = frame.f_back
+    return None
 
 
 @dataclass
@@ -20,6 +36,8 @@ class Graph:
     values: dict[str, Value] = field(default_factory=dict)
     inputs: list[str] = field(default_factory=list)   # ordered graph input names
     outputs: list[str] = field(default_factory=list)  # ordered graph output names
+    # op name → (file, line) of the model code that created it; used by mdl.viewer
+    locations: dict[str, tuple[str, int]] = field(default_factory=dict, repr=False, compare=False)
 
     def add_value(self, name: str, type: Optional[TensorType] = None, producer: Optional[Op] = None) -> Value:
         if name in self.values:
@@ -32,6 +50,9 @@ class Graph:
         for out in op.outputs:
             self.add_value(out, producer=op)
         self.ops.append(op)
+        loc = _caller_outside_ir()
+        if loc is not None:
+            self.locations[op.name] = loc
         return op
 
     def __repr__(self):
