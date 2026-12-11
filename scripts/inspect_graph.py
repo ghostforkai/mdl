@@ -11,6 +11,7 @@ Models:
     smollm2             SmolLM2-135M  (fetches config from HF)
     smollm2-360m        SmolLM2-360M
     smollm2-1.7b        SmolLM2-1.7B
+    qwen3.5             Qwen3.5 dense text model (tiny default config)
 
 Flags:
     --emit              also print the generated PyTorch source
@@ -55,6 +56,16 @@ def build_graph(model: str):
             num_key_value_heads=2, vocab_size=1000,
         )
         return build_llama_for_causal_lm(cfg), LLAMA_INPUTS
+
+    if model == "qwen3.5":
+        from mdl.models.qwen3_5 import Qwen35Config, build_qwen3_5_for_causal_lm
+        cfg = Qwen35Config(
+            num_hidden_layers=4, hidden_size=64, intermediate_size=128,
+            num_attention_heads=4, num_key_value_heads=2, head_dim=32,
+            linear_num_key_heads=2, linear_num_value_heads=4,
+            linear_key_head_dim=16, linear_value_head_dim=16, vocab_size=1000,
+        )
+        return build_qwen3_5_for_causal_lm(cfg), LLAMA_INPUTS
 
     if model.startswith("smollm2"):
         from transformers import AutoConfig

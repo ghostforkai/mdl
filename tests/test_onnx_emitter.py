@@ -70,9 +70,14 @@ class TestONNXStructure:
         # Should have weight tensors for every Linear
         assert len(self.proto.graph.initializer) > 0
 
-    def test_opset_17(self):
+    def test_opset(self):
+        from mdl.backends.onnx import OPSET
         opsets = {o.domain: o.version for o in self.proto.opset_import}
-        assert opsets[""] == 17
+        assert opsets[""] == OPSET == 27
+
+    def test_full_check(self):
+        # full_check also runs ONNX shape inference against every node's schema
+        onnx.checker.check_model(self.proto, full_check=True)
 
 
 # ---------------------------------------------------------------------------

@@ -8,8 +8,8 @@ license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "huggingface-hub",
-    "onnx>=1.21.0",
-    "onnxruntime>=1.24.3",
+    "onnx>=1.23.2",
+    "onnxruntime>=1.32.0",
     "rich>=15.0.0",
     "torch",
     "transformers",

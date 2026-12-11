@@ -45,6 +45,10 @@ def _assign(targets: list[str], value: ast.expr) -> ast.Assign:
     return ast.Assign(targets=[tgt], value=value, lineno=0, col_offset=0)
 
 
+def _attr_expr(value: ast.expr, attr: str) -> ast.Attribute:
+    return ast.Attribute(value=value, attr=attr, ctx=ast.Load())
+
+
 def _self_attr(attr: str) -> ast.Attribute:
     return ast.Attribute(value=_name("self"), attr=attr, ctx=ast.Load())
 
@@ -70,6 +74,7 @@ def _bool(v: bool) -> ast.Constant:
 _PARAMETERIZED = {
     "Embedding", "Linear", "LayerNorm", "RMSNorm",
     "QKVProject", "GLULinear", "SeparateQKVProject",
+    "CausalConv1d", "DeltaGates", "GatedRMSNorm",
 }
 
 
@@ -99,11 +104,28 @@ def _init_stmt(op) -> Optional[ast.Assign]:
         ))
 
     if t == "RMSNorm":
+        if getattr(op, "unit_offset", False):
+            return _self_assign(op.name, _call(
+                _name("_RMSNormUnitOffset"), _const(op.normalized_dim), eps=_const(op.eps)))
         return _self_assign(op.name, _call(
             _attr("nn", "RMSNorm"),
             _const(op.normalized_dim),
             eps=_const(op.eps),
         ))
+
+    if t == "CausalConv1d":
+        # depthwise; left padding of kernel_size - 1, the extra right outputs are dropped in forward
+        return _self_assign(op.name, nn("Conv1d",
+            _const(op.channels), _const(op.channels), _const(op.kernel_size),
+            groups=_const(op.channels), padding=_const(op.kernel_size - 1), bias=_bool(False),
+        ))
+
+    if t == "DeltaGates":
+        return _self_assign(op.name, _call(_name("_DeltaGates"), _const(op.num_heads)))
+
+    if t == "GatedRMSNorm":
+        return _self_assign(op.name, _call(
+            _name("_GatedRMSNorm"), _const(op.normalized_dim), eps=_const(op.eps)))
 
     if t == "QKVProject":
         # fused qkv: Linear(hidden, 3*num_heads*head_dim)
@@ -247,6 +269,43 @@ def _op_stmts(op, ctx: dict) -> list[ast.stmt]:
     if t == "Softmax":
         return assign(_call(_name("F_softmax"), _name(ins[0]), dim=_const(op.dim)))
 
+    if t == "Sigmoid":
+        return assign(_call(_attr("torch", "sigmoid"), _name(ins[0])))
+
+    if t == "L2Norm":
+        return assign(_call(_name("_l2norm"), _name(ins[0]), eps=_const(op.eps)))
+
+    if t == "Split":
+        return assign(_call(_attr("torch", "split"), _name(ins[0]),
+                            ast.List(elts=[_const(n) for n in op.sizes], ctx=ast.Load()),
+                            dim=_const(op.dim)))
+
+    # --- Linear attention ---
+    if t == "CausalConv1d":
+        # [B, S, C] → conv over S → keep the first S outputs (causal) → [B, S, C]
+        conv = f"_{op.name}_out"
+        return [
+            _assign([conv], _call(_self_attr(op.name), _call(_attr(ins[0], "transpose"), _const(1), _const(2)))),
+            _assign(outs, _call(
+                _attr_expr(ast.Subscript(
+                    value=_name(conv),
+                    slice=ast.Tuple(elts=[ast.Constant(value=Ellipsis),
+                                          ast.Slice(upper=_call(_attr(ins[0], "size"), _const(1)))],
+                                    ctx=ast.Load()),
+                    ctx=ast.Load()), "transpose"),
+                _const(1), _const(2))),
+        ]
+
+    if t == "DeltaGates":
+        return assign(_call(_self_attr(op.name), _name(ins[0]), _name(ins[1])))
+
+    if t == "GatedDeltaRule":
+        return assign(_call(_name("_gated_delta_rule"), *[_name(x) for x in ins],
+                            repeats=_const(op.num_v_heads // op.num_k_heads)))
+
+    if t == "GatedRMSNorm":
+        return assign(_call(_self_attr(op.name), _name(ins[0]), _name(ins[1])))
+
     # --- Dropout ---
     if t == "Dropout":
         return assign(_call(_attr("F", "dropout"), _name(ins[0]),
@@ -254,7 +313,10 @@ def _op_stmts(op, ctx: dict) -> list[ast.stmt]:
 
     # --- Shape ops ---
     if t == "Reshape":
-        return assign(_call(_attr(ins[0], "reshape"), *[_const(d) for d in op.shape]))
+        # A symbolic dim keeps the input's size at the same position (ONNX Reshape's 0).
+        dims = [_const(d) if isinstance(d, int) else _call(_attr(ins[0], "size"), _const(i))
+                for i, d in enumerate(op.shape)]
+        return assign(_call(_attr(ins[0], "reshape"), *dims))
 
     if t == "Transpose":
         return assign(_call(_attr(ins[0], "transpose"), _const(op.dim0), _const(op.dim1)))
@@ -490,17 +552,21 @@ _ROPE_HELPER = textwrap.dedent("""
         return cos, sin
 
     def _apply_rope(q, k, cos, sin):
-        # q, k: [B, H, S, D]   cos, sin: [B, S, D]
+        # q, k: [B, H, S, D]   cos, sin: [B, S, R] with R <= D (partial rotary: the
+        # first R dims of each head are rotated, the rest pass through)
         def rotate_half(x):
             h = x.shape[-1] // 2
             return torch.cat([-x[..., h:], x[..., :h]], dim=-1)
-        # broadcast over heads: [B, 1, S, D]
+        def rotate(x):
+            r = cos.shape[-1]
+            x_rot, x_pass = x[..., :r].float(), x[..., r:]
+            # rotate in fp32 for accuracy, then return in the input dtype (bf16/fp16 training)
+            out = (x_rot * cos) + (rotate_half(x_rot) * sin)
+            return torch.cat([out.to(x.dtype), x_pass], dim=-1)
+        # broadcast over heads: [B, 1, S, R]
         cos = cos.unsqueeze(1)
         sin = sin.unsqueeze(1)
-        # rotate in fp32 for accuracy, then return in the input dtype (bf16/fp16 training)
-        q_rot = (q.float() * cos) + (rotate_half(q.float()) * sin)
-        k_rot = (k.float() * cos) + (rotate_half(k.float()) * sin)
-        return q_rot.to(q.dtype), k_rot.to(k.dtype)
+        return rotate(q), rotate(k)
 
     def _with_causal(mask, q, k):
         # merge a causal triangle into an arbitrary (bool or additive) attention mask
@@ -509,6 +575,107 @@ _ROPE_HELPER = textwrap.dedent("""
             return mask & causal
         return mask.masked_fill(~causal, float("-inf"))
 """).strip()
+
+
+_LINEAR_ATTENTION_HELPER = textwrap.dedent("""
+    def _l2norm(x, eps=1e-6):
+        return x * torch.rsqrt((x * x).sum(dim=-1, keepdim=True) + eps)
+
+    class _RMSNormUnitOffset(nn.Module):
+        # RMSNorm scaled by (1 + weight), computed in float32 (Qwen3-Next / Qwen3.5)
+        def __init__(self, dim, eps=1e-6):
+            super().__init__()
+            self.eps = eps
+            self.weight = nn.Parameter(torch.zeros(dim))
+
+        def forward(self, x):
+            h = x.float()
+            h = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + self.eps)
+            return (h * (1.0 + self.weight.float())).type_as(x)
+
+    class _GatedRMSNorm(nn.Module):
+        # RMSNorm(x) * weight * silu(z)
+        def __init__(self, dim, eps=1e-6):
+            super().__init__()
+            self.eps = eps
+            self.weight = nn.Parameter(torch.ones(dim))
+
+        def forward(self, x, z):
+            dtype = x.dtype
+            h = x.float()
+            h = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + self.eps)
+            h = self.weight * h.to(dtype)
+            return (h * F.silu(z.float())).to(dtype)
+
+    class _DeltaGates(nn.Module):
+        # g = -exp(A_log) * softplus(a + dt_bias) (log-space decay), beta = sigmoid(b)
+        def __init__(self, num_heads):
+            super().__init__()
+            self.A_log = nn.Parameter(torch.log(torch.empty(num_heads).uniform_(1, 16)))
+            self.dt_bias = nn.Parameter(torch.ones(num_heads))
+
+        def forward(self, a, b):
+            g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+            return g, b.sigmoid()
+
+    def _gated_delta_rule(q, k, v, g, beta, repeats=1, chunk_size=64):
+        # Chunked gated delta rule, adapted from Hugging Face transformers'
+        # torch_chunk_gated_delta_rule (Apache-2.0).
+        # q, k: [B, S, Hk, Dk] (L2-normalised); v: [B, S, Hv, Dv]; g, beta: [B, S, Hv]
+        dtype = q.dtype
+        if repeats > 1:
+            q = q.repeat_interleave(repeats, dim=2)
+            k = k.repeat_interleave(repeats, dim=2)
+        q, k, v, beta, g = [x.transpose(1, 2).contiguous().float() for x in (q, k, v, beta, g)]
+        batch, heads, seq, dk = k.shape
+        dv = v.shape[-1]
+        pad = (chunk_size - seq % chunk_size) % chunk_size
+        q, k, v = (F.pad(x, (0, 0, 0, pad)) for x in (q, k, v))
+        beta, g = F.pad(beta, (0, pad)), F.pad(g, (0, pad))
+        total = seq + pad
+        q = q * dk ** -0.5
+        v_beta = v * beta.unsqueeze(-1)
+        k_beta = k * beta.unsqueeze(-1)
+        q, k, v, k_beta, v_beta = (x.reshape(batch, heads, -1, chunk_size, x.shape[-1])
+                                   for x in (q, k, v, k_beta, v_beta))
+        g = g.reshape(batch, heads, -1, chunk_size).cumsum(dim=-1)
+        upper = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=q.device), diagonal=0)
+        decay = (g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().float().tril()
+        attn = -((k_beta @ k.transpose(-1, -2)) * decay).masked_fill(upper, 0)
+        for i in range(1, chunk_size):
+            row = attn[..., i, :i].clone()
+            sub = attn[..., :i, :i].clone()
+            attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
+        attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
+        v = attn @ v_beta
+        k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
+        state = torch.zeros(batch, heads, dk, dv, dtype=v.dtype, device=v.device)
+        out = torch.zeros_like(v)
+        for i in range(total // chunk_size):
+            q_i, k_i, v_i = q[:, :, i], k[:, :, i], v[:, :, i]
+            a_i = q_i @ k_i.transpose(-1, -2) * decay[:, :, i]   # decay is lower-triangular
+            v_new = v_i - k_cumdecay[:, :, i] @ state
+            out[:, :, i] = (q_i * g[:, :, i, :, None].exp()) @ state + a_i @ v_new
+            state = (state * g[:, :, i, -1, None, None].exp()
+                     + (k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(-1, -2) @ v_new)
+        out = out.reshape(batch, heads, -1, dv)[:, :, :seq]
+        return out.transpose(1, 2).contiguous().to(dtype)
+""").strip()
+
+_LINEAR_ATTENTION_OPS = {"L2Norm", "CausalConv1d", "DeltaGates", "GatedDeltaRule", "GatedRMSNorm"}
+
+
+def _op_types(graph: Graph) -> set[str]:
+    found = set()
+    for op in graph.ops:
+        found.add(type(op).__name__)
+        if type(op).__name__ == "RMSNorm" and getattr(op, "unit_offset", False):
+            found.add("RMSNormUnitOffset")
+        for attr in ("true_branch", "false_branch", "body", "cond_graph"):
+            sub = getattr(op, attr, None)
+            if isinstance(sub, Graph):
+                found |= _op_types(sub)
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -622,4 +789,7 @@ def emit(graph: Graph, *, class_name: Optional[str] = None) -> str:
         import torch.nn.functional as F
     """)
 
-    return imports + "\n\n" + _ROPE_HELPER + "\n\n\n" + ast.unparse(module) + "\n"
+    helpers = [_ROPE_HELPER]
+    if _op_types(graph) & (_LINEAR_ATTENTION_OPS | {"RMSNormUnitOffset"}):
+        helpers.append(_LINEAR_ATTENTION_HELPER)
+    return imports + "\n\n" + "\n\n\n".join(helpers) + "\n\n\n" + ast.unparse(module) + "\n"

@@ -1,8 +1,10 @@
 """
 ONNX backend — emits a self-contained ONNX ModelProto from an mdl IR graph.
 
-Stateless export (no KV cache). Every op maps to standard ONNX opset 17 ops.
-RoPE and GQA are decomposed into primitives — no custom kernels required.
+Stateless export (no KV cache), opset 27. Attention uses onnxruntime's fused
+com.microsoft kernels (GroupQueryAttention, MultiHeadAttention, RotaryEmbedding)
+where they apply, and the standard RotaryEmbedding / Attention ops otherwise.
+Gated DeltaNet layers use the standard LinearAttention op.
 
 Usage:
     from mdl.backends.onnx import emit
@@ -18,7 +20,9 @@ from ..ir.graph import Graph
 from ..ir.types import TensorType, DType
 from ..ir import ops as O
 
-OPSET = 17
+# Opset 27 is the first with LinearAttention (Gated DeltaNet); 23 added the
+# standard RotaryEmbedding and Attention ops.
+OPSET = 27
 
 # ---------------------------------------------------------------------------
 # dtype helpers
@@ -81,6 +85,11 @@ class _Ctx:
         # Maps ApplyRoPE output name → (cos_cache, sin_cache, num_heads, head_dim)
         # so FullAttention/SlidingWindowAttention can emit com.microsoft.RotaryEmbedding.
         self.mha_rope_info: dict[str, tuple] = {}
+        # GQAAttention ops that the contrib GroupQueryAttention kernel can't take
+        # (partial rotary it doesn't support): they lower to the standard
+        # RotaryEmbedding + Attention ops instead, on [B, H, S, D] tensors.
+        self.std_attention: set[str] = set()
+        self.std_rope_outputs: set[str] = set()
 
     def fresh(self, prefix: str) -> str:
         n = self._counter.get(prefix, 0)
@@ -119,18 +128,20 @@ class _Ctx:
         return self.const_tensor(name, arr)
 
     def linear(self, x: str, out_name: str, op_name: str,
-               in_features: int, out_features: int, bias: bool) -> None:
+               in_features: int, out_features: int, bias: bool,
+               param_name: Optional[str] = None) -> None:
         """Emit a Linear projection using MatMul + optional Add.
         Works for any input rank (2D, 3D, ...).
-        Weight initializer is named {op_name}.weight (matching PyTorch state_dict).
+        Weight initializer is named {param_name or op_name}.weight (matching PyTorch state_dict).
         """
-        w  = f"{op_name}.weight"
+        param_name = param_name or op_name
+        w  = f"{param_name}.weight"
         wt = self.fresh(f"{op_name}_wt")
         self.const_tensor(w, np.zeros((out_features, in_features), dtype=np.float32))
         self.node("Transpose", [w], [wt], name=f"{op_name}_wt", perm=[1, 0])
         if bias:
             mm = self.fresh(f"{op_name}_mm")
-            b  = f"{op_name}.bias"
+            b  = f"{param_name}.bias"
             self.const_tensor(b, np.zeros((out_features,), dtype=np.float32))
             self.node("MatMul", [x, wt], [mm], name=f"{op_name}_mm")
             self.node("Add",    [mm, b], [out_name], name=op_name)
@@ -141,6 +152,18 @@ class _Ctx:
 # ---------------------------------------------------------------------------
 # Per-op ONNX lowering
 # ---------------------------------------------------------------------------
+
+def _rms_normalize(ctx: _Ctx, x: str, eps: float, prefix: str) -> str:
+    """x / sqrt(mean(x^2, last dim) + eps); returns the output value name."""
+    sq, mean_, add_, root, out = (ctx.fresh(f"{prefix}_{s}") for s in ("sq", "mean", "add", "sqrt", "normed"))
+    ctx.node("Mul", [x, x], [sq], name=f"{prefix}_sq")
+    ctx.node("ReduceMean", [sq, ctx.const_1d(f"{prefix}_axes", [-1], np.int64)], [mean_],
+             name=f"{prefix}_mean", keepdims=1)
+    ctx.node("Add", [mean_, ctx.const_scalar(f"{prefix}_eps", eps, np.float32)], [add_], name=f"{prefix}_eps")
+    ctx.node("Sqrt", [add_], [root], name=f"{prefix}_sqrt")
+    ctx.node("Div", [x, root], [out], name=f"{prefix}_div")
+    return out
+
 
 def _lower_op(op, ctx: _Ctx) -> None:
     t    = type(op).__name__
@@ -161,24 +184,110 @@ def _lower_op(op, ctx: _Ctx) -> None:
 
     # --- RMSNorm ---
     if t == "RMSNorm":
-        # ONNX opset 18 has GroupNormalization; opset 17 doesn't have RMSNorm.
-        # Decompose: x / sqrt(mean(x^2) + eps) * weight
-        x      = ins[0]
-        sq     = ctx.fresh(f"{op.name}_sq")
-        mean_  = ctx.fresh(f"{op.name}_mean")
-        eps_t  = ctx.fresh(f"{op.name}_eps")
-        add_   = ctx.fresh(f"{op.name}_add")
-        rsqrt_ = ctx.fresh(f"{op.name}_rsqrt")
-        scale_ = ctx.fresh(f"{op.name}_scale")
-        w      = f"{op.name}.weight"
+        # x / sqrt(mean(x^2) + eps) * weight, or * (1 + weight) with unit_offset
+        unit_offset = getattr(op, "unit_offset", False)
+        normed = _rms_normalize(ctx, ins[0], op.eps, op.name)
+        w = f"{op.name}.weight"
+        ctx.const_tensor(w, (np.zeros if unit_offset else np.ones)((op.normalized_dim,), dtype=np.float32))
+        if unit_offset:
+            one = ctx.const_scalar(f"{op.name}_one", 1.0, np.float32)
+            w_eff = ctx.fresh(f"{op.name}_w1")
+            ctx.node("Add", [w, one], [w_eff], name=f"{op.name}_w1")
+            w = w_eff
+        ctx.node("Mul", [normed, w], outs, name=op.name)
+        return
+
+    if t == "Sigmoid":
+        ctx.node("Sigmoid", [ins[0]], outs, name=op.name)
+        return
+
+    if t == "L2Norm":
+        # x / sqrt(sum(x^2) + eps)
+        x = ins[0]
+        sq, sum_, add_, root = (ctx.fresh(f"{op.name}_{s}") for s in ("sq", "sum", "add", "sqrt"))
+        ctx.node("Mul", [x, x], [sq], name=f"{op.name}_sq")
+        ctx.node("ReduceSum", [sq, ctx.const_1d(f"{op.name}_axes", [-1], np.int64)], [sum_],
+                 name=f"{op.name}_sum", keepdims=1)
+        ctx.node("Add", [sum_, ctx.const_scalar(f"{op.name}_eps", op.eps, np.float32)], [add_],
+                 name=f"{op.name}_eps")
+        ctx.node("Sqrt", [add_], [root], name=f"{op.name}_sqrt")
+        ctx.node("Div", [x, root], outs, name=op.name)
+        return
+
+    if t == "Split":
+        sizes = ctx.const_1d(f"{op.name}_sizes", list(op.sizes), np.int64)
+        ctx.node("Split", [ins[0], sizes], outs, name=op.name, axis=op.dim)
+        return
+
+    # --- Linear attention (Gated DeltaNet) ---
+    if t == "CausalConv1d":
+        # [B, S, C] → [B, C, S] → depthwise Conv, left-padded by k-1 → [B, S, C]
+        w = f"{op.name}.weight"
+        ctx.const_tensor(w, np.zeros((op.channels, 1, op.kernel_size), dtype=np.float32))
+        x_t, conv = ctx.fresh(f"{op.name}_in_t"), ctx.fresh(f"{op.name}_conv")
+        ctx.node("Transpose", [ins[0]], [x_t], name=f"{op.name}_in_t", perm=[0, 2, 1])
+        ctx.node("Conv", [x_t, w], [conv], name=f"{op.name}_conv",
+                 group=op.channels, kernel_shape=[op.kernel_size], pads=[op.kernel_size - 1, 0])
+        ctx.node("Transpose", [conv], outs, name=op.name, perm=[0, 2, 1])
+        return
+
+    if t == "DeltaGates":
+        # g = -exp(A_log) * softplus(a + dt_bias); beta = sigmoid(b)
+        a, b = ins
+        g_out, beta_out = outs
+        a_log, dt_bias = f"{op.name}.A_log", f"{op.name}.dt_bias"
+        ctx.const_tensor(a_log, np.zeros((op.num_heads,), dtype=np.float32))
+        ctx.const_tensor(dt_bias, np.ones((op.num_heads,), dtype=np.float32))
+        shifted, soft, rate, neg_rate = (ctx.fresh(f"{op.name}_{s}") for s in ("shift", "softplus", "rate", "neg"))
+        ctx.node("Add", [a, dt_bias], [shifted], name=f"{op.name}_shift")
+        ctx.node("Softplus", [shifted], [soft], name=f"{op.name}_softplus")
+        ctx.node("Exp", [a_log], [rate], name=f"{op.name}_rate")
+        ctx.node("Neg", [rate], [neg_rate], name=f"{op.name}_neg")
+        ctx.node("Mul", [neg_rate, soft], [g_out], name=f"{op.name}_g")
+        ctx.node("Sigmoid", [b], [beta_out], name=f"{op.name}_beta")
+        return
+
+    if t == "GatedDeltaRule":
+        # ONNX LinearAttention (opset 27), update_rule="gated_delta", on [B, S, H*D] tensors.
+        # Opset 27 wants q/k with as many heads as v, so each q/k head is repeated
+        # num_v_heads / num_k_heads times (opset 29 adds v_num_heads for this).
+        q, k, v, g, beta = ins
+        r = op.num_v_heads // op.num_k_heads
+
+        def flat_heads(x: str, tag: str, repeat: int) -> str:
+            if repeat > 1:
+                # [B, S, Hk, D] → [B, S, Hk, 1, D] → [B, S, Hk, r, D]
+                unsq, exp_ = ctx.fresh(f"{op.name}_{tag}_unsq"), ctx.fresh(f"{op.name}_{tag}_rep")
+                ctx.node("Unsqueeze", [x, ctx.const_1d(f"{op.name}_ax3", [3], np.int64)], [unsq],
+                         name=f"{op.name}_{tag}_unsq")
+                ctx.node("Expand", [unsq, ctx.const_1d(f"{op.name}_rep", [1, 1, 1, repeat, 1], np.int64)],
+                         [exp_], name=f"{op.name}_{tag}_rep")
+                x = exp_
+            flat = ctx.fresh(f"{op.name}_{tag}_flat")
+            ctx.node("Reshape", [x, ctx.const_1d(f"{op.name}_flat", [0, 0, -1], np.int64)], [flat],
+                     name=f"{op.name}_{tag}_flat")
+            return flat
+
+        q3, k3, v3 = flat_heads(q, "q", r), flat_heads(k, "k", r), flat_heads(v, "v", 1)
+        out3, state = ctx.fresh(f"{op.name}_out"), ctx.fresh(f"{op.name}_state")
+        ctx.node("LinearAttention", [q3, k3, v3, "", g, beta], [out3, state], name=op.name,
+                 update_rule="gated_delta", q_num_heads=op.num_v_heads, kv_num_heads=op.num_v_heads,
+                 scale=float(op.k_head_dim ** -0.5))
+        ctx.node("Reshape", [out3, ctx.const_1d(f"{op.name}_heads", [0, 0, op.num_v_heads, op.v_head_dim], np.int64)],
+                 outs, name=f"{op.name}_heads")
+        return
+
+    if t == "GatedRMSNorm":
+        # rmsnorm(x) * weight * silu(z)
+        x, z = ins
+        w = f"{op.name}.weight"
         ctx.const_tensor(w, np.ones((op.normalized_dim,), dtype=np.float32))
-        ctx.const_tensor(eps_t, np.array(op.eps, dtype=np.float32))
-        ctx.node("Mul",       [x, x],          [sq],     name=f"{op.name}_sq")
-        ctx.node("ReduceMean",[sq],             [mean_],  name=f"{op.name}_mean",   axes=[-1], keepdims=1)
-        ctx.node("Add",       [mean_, eps_t],   [add_],   name=f"{op.name}_eps")
-        ctx.node("Sqrt",      [add_],           [rsqrt_], name=f"{op.name}_sqrt")
-        ctx.node("Div",       [x, rsqrt_],      [scale_], name=f"{op.name}_div")
-        ctx.node("Mul",       [scale_, w],      outs,     name=op.name)
+        normed = _rms_normalize(ctx, x, op.eps, op.name)
+        scaled, z_sig, z_act = (ctx.fresh(f"{op.name}_{s}") for s in ("scaled", "zsig", "zact"))
+        ctx.node("Mul", [normed, w], [scaled], name=f"{op.name}_scaled")
+        ctx.node("Sigmoid", [z], [z_sig], name=f"{op.name}_zsig")
+        ctx.node("Mul", [z, z_sig], [z_act], name=f"{op.name}_zact")
+        ctx.node("Mul", [scaled, z_act], outs, name=op.name)
         return
 
     # --- LayerNorm ---
@@ -248,7 +357,8 @@ def _lower_op(op, ctx: _Ctx) -> None:
         raw_outs = [ctx.fresh(f"{op.name}_s{i}") for i in range(n)]
         ctx.node("Split", [ins[0], split_sizes], raw_outs, name=f"{op.name}_split", axis=op.dim)
         for raw, out in zip(raw_outs, outs):
-            ctx.node("Squeeze", [raw], [out], name=f"{op.name}_sq_{out}", axes=[op.dim])
+            sq_axes = ctx.const_1d(f"{op.name}_sq_axes", [op.dim], np.int64)
+            ctx.node("Squeeze", [raw, sq_axes], [out], name=f"{op.name}_sq_{out}")
         return
 
     if t == "Chunk":
@@ -378,7 +488,15 @@ def _lower_op(op, ctx: _Ctx) -> None:
         q, k, cos, sin = ins
         q_out, k_out   = outs
 
-        if q_out in ctx.gqa_rope_outputs:
+        if q_out in ctx.std_rope_outputs:
+            # Standard RotaryEmbedding (opset 23) on [B, H, S, D]; rotates the first
+            # 2 * cache_width dims of each head and passes the rest through
+            cos_cache, sin_cache = ctx.rope_caches[cos]
+            rotary_dim = 2 * int(next(i.dims[1] for i in ctx.inits if i.name == cos_cache))
+            for x, out in ((q, q_out), (k, k_out)):
+                ctx.node("RotaryEmbedding", [x, cos_cache, sin_cache, "position_ids"], [out],
+                         name=f"{op.name}_{out}", interleaved=0, rotary_embedding_dim=rotary_dim)
+        elif q_out in ctx.gqa_rope_outputs:
             # GQA path: fused into GroupQueryAttention — be a no-op.
             # Record aliases so GQA can walk back to the flat pre-transpose tensor.
             ctx.node("Identity", [q], [q_out], name=f"{op.name}_q_id")
@@ -443,6 +561,18 @@ def _lower_op(op, ctx: _Ctx) -> None:
         return
 
     # --- GQAAttention ---
+    if t == "GQAAttention" and op.name in ctx.std_attention:
+        # Standard Attention (opset 23): 4D [B, H, S, D] inputs, GQA by head count
+        q, k, v, _mask = ins
+        scale = op.scale if op.scale is not None else op.head_dim ** -0.5
+        attn, attn_t = ctx.fresh(f"{op.name}_bhsd"), ctx.fresh(f"{op.name}_bshd")
+        ctx.node("Attention", [q, k, v], [attn], name=op.name,
+                 is_causal=int(op.is_causal), scale=float(scale))
+        ctx.node("Transpose", [attn], [attn_t], name=f"{op.name}_t", perm=[0, 2, 1, 3])
+        ctx.node("Reshape", [attn_t, ctx.const_1d(f"{op.name}_flat", [0, 0, -1], np.int64)], outs,
+                 name=f"{op.name}_flat")
+        return
+
     if t == "GQAAttention":
         # Use com.microsoft.GroupQueryAttention — a single fused kernel that
         # handles GQA repeat, causal masking, scaling, and (optionally) RoPE.
@@ -617,7 +747,7 @@ def _lower_op(op, ctx: _Ctx) -> None:
     if t == "GLULinear":
         raw = ctx.fresh(f"{op.name}_raw")
         ctx.linear(ins[0], raw, f"{op.name}_proj",
-                   op.in_features, op.out_features * 2, op.bias)
+                   op.in_features, op.out_features * 2, op.bias, param_name=op.name)
         a_ = ctx.fresh(f"{op.name}_a")
         b_ = ctx.fresh(f"{op.name}_b_")
         split_half = ctx.const_1d(f"{op.name}_split_sz", [op.out_features, op.out_features], np.int64)
@@ -653,6 +783,35 @@ def _lower_op(op, ctx: _Ctx) -> None:
 # Public API
 # ---------------------------------------------------------------------------
 
+def load_weights(proto: onnx.ModelProto, weights: dict, *, strict: bool = True) -> int:
+    """Copy parameters into the model's initializers, in place. Returns how many were set.
+
+    ONNX initializers are named exactly like the parameters of the PyTorch
+    module the same graph compiles to (`{op_name}.weight`, …), so a PyTorch
+    `state_dict()` from `mdl.runtime.compile(graph)` can be passed directly.
+    Values may be torch tensors or numpy arrays.
+
+    With strict=True, every weight given must match an initializer of the same shape.
+    """
+    by_name = {init.name: init for init in proto.graph.initializer}
+    problems, loaded = [], 0
+    for name, value in weights.items():
+        arr = value.detach().float().cpu().numpy() if hasattr(value, "detach") else np.asarray(value)
+        init = by_name.get(name)
+        if init is None:
+            problems.append(f"no initializer named '{name}'")
+            continue
+        expected = tuple(init.dims)
+        if arr.shape != expected:
+            problems.append(f"'{name}': shape {arr.shape} != initializer shape {expected}")
+            continue
+        init.CopyFrom(numpy_helper.from_array(arr.astype(np.float32), name=name))
+        loaded += 1
+    if strict and problems:
+        raise ValueError("load_weights:\n  " + "\n  ".join(problems))
+    return loaded
+
+
 def emit(
     graph: Graph,
     input_shapes: dict[str, TensorType],
@@ -666,7 +825,7 @@ def emit(
         graph:        the IR graph to export
         input_shapes: concrete or symbolic TensorTypes for each graph input,
                       e.g. {"input_ids": TensorType((1, 16), DType.I64), ...}
-        opset:        ONNX opset version (default 17)
+        opset:        ONNX opset version (default OPSET)
 
     Returns:
         onnx.ModelProto — save with onnx.save(proto, path)
@@ -678,11 +837,22 @@ def emit(
 
     # Pre-scan: find ApplyRoPE outputs that feed directly into GQAAttention.
     # Those get the fused do_rotary=1 treatment; all others emit primitive nodes.
+    producers = {out: op for op in graph.ops for out in op.outputs}
     for op in graph.ops:
-        if type(op).__name__ == "GQAAttention":
-            # GQA inputs are [q, k, v, mask] — q and k come from ApplyRoPE outputs
-            for inp in op.inputs[:2]:
-                ctx.gqa_rope_outputs.add(inp)
+        if type(op).__name__ != "GQAAttention":
+            continue
+        rope = producers.get(op.inputs[0])
+        if type(rope).__name__ == "ApplyRoPE":
+            rope_dim = producers[rope.inputs[2]].head_dim   # the RoPEEmbedding's rotated width
+            # contrib GroupQueryAttention rotates all of each head, or a prefix whose
+            # half-width is a multiple of 8
+            if rope_dim != op.head_dim and (rope_dim > op.head_dim or (rope_dim // 2) % 8):
+                ctx.std_attention.add(op.name)
+                ctx.std_rope_outputs.update(rope.outputs)
+                continue
+        # GQA inputs are [q, k, v, mask] — q and k come from ApplyRoPE outputs
+        for inp in op.inputs[:2]:
+            ctx.gqa_rope_outputs.add(inp)
 
     # Lower every op
     for op in graph.ops:
@@ -744,5 +914,4 @@ def emit(
             helper.make_opsetid("com.microsoft", 1),
         ],
     )
-    model.ir_version = 8
     return model

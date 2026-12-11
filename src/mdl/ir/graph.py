@@ -122,13 +122,69 @@ class GraphBuilder:
         return out
 
     def rms_norm(self, input: str, *, normalized_dim: int, eps: float = 1e-5,
-                 name: Optional[str] = None) -> str:
+                 unit_offset: bool = False, name: Optional[str] = None) -> str:
         from .ops import RMSNorm
         out = name or self._uid("rmsnorm")
         self.graph.add_op(RMSNorm(
             name=out, inputs=[input], outputs=[out],
-            normalized_dim=normalized_dim, eps=eps,
+            normalized_dim=normalized_dim, eps=eps, unit_offset=unit_offset,
         ))
+        return out
+
+    def sigmoid(self, input: str, *, name: Optional[str] = None) -> str:
+        from .ops import Sigmoid
+        out = name or self._uid("sigmoid")
+        self.graph.add_op(Sigmoid(name=out, inputs=[input], outputs=[out]))
+        return out
+
+    def l2_norm(self, input: str, *, eps: float = 1e-6, name: Optional[str] = None) -> str:
+        from .ops import L2Norm
+        out = name or self._uid("l2norm")
+        self.graph.add_op(L2Norm(name=out, inputs=[input], outputs=[out], eps=eps))
+        return out
+
+    def split(self, input: str, *, sizes: tuple[int, ...], dim: int = -1,
+              name: Optional[str] = None) -> list[str]:
+        from .ops import Split
+        base = name or self._uid("split")
+        outs = [f"{base}_{i}" for i in range(len(sizes))]
+        self.graph.add_op(Split(name=base, inputs=[input], outputs=outs, sizes=tuple(sizes), dim=dim))
+        return outs
+
+    def causal_conv1d(self, input: str, *, channels: int, kernel_size: int,
+                      name: Optional[str] = None) -> str:
+        from .ops import CausalConv1d
+        out = name or self._uid("conv")
+        self.graph.add_op(CausalConv1d(name=out, inputs=[input], outputs=[out],
+                                       channels=channels, kernel_size=kernel_size))
+        return out
+
+    def delta_gates(self, a: str, b: str, *, num_heads: int,
+                    name: Optional[str] = None) -> tuple[str, str]:
+        from .ops import DeltaGates
+        base = name or self._uid("gates")
+        g, beta = f"{base}_g", f"{base}_beta"
+        self.graph.add_op(DeltaGates(name=base, inputs=[a, b], outputs=[g, beta], num_heads=num_heads))
+        return g, beta
+
+    def gated_delta_rule(self, q: str, k: str, v: str, g: str, beta: str, *,
+                         num_k_heads: int, num_v_heads: int, k_head_dim: int, v_head_dim: int,
+                         name: Optional[str] = None) -> str:
+        from .ops import GatedDeltaRule
+        out = name or self._uid("delta")
+        self.graph.add_op(GatedDeltaRule(
+            name=out, inputs=[q, k, v, g, beta], outputs=[out],
+            num_k_heads=num_k_heads, num_v_heads=num_v_heads,
+            k_head_dim=k_head_dim, v_head_dim=v_head_dim,
+        ))
+        return out
+
+    def gated_rms_norm(self, x: str, z: str, *, normalized_dim: int, eps: float = 1e-6,
+                       name: Optional[str] = None) -> str:
+        from .ops import GatedRMSNorm
+        out = name or self._uid("gated_norm")
+        self.graph.add_op(GatedRMSNorm(name=out, inputs=[x, z], outputs=[out],
+                                       normalized_dim=normalized_dim, eps=eps))
         return out
 
     def dropout(self, input: str, *, p: float = 0.0, name: Optional[str] = None) -> str:

@@ -102,6 +102,7 @@ uv run python scripts/export_smollm2_onnx.py --html smollm2.html
 | SmolLM2 | `mdl.models.smollm2` | `scripts/run_smollm2.py`, `scripts/export_smollm2_onnx.py` |
 | SmolLM3 (per-layer NoPE) | `mdl.models.smollm3` | `scripts/run_smollm3.py` |
 | ModernBERT (global + sliding attention) | `mdl.models.modernbert` | `scripts/run_modernbert.py` |
+| Qwen3.5, dense text (Gated DeltaNet + gated attention) | `mdl.models.qwen3_5` | |
 
 The example scripts load pretrained weights from the Hugging Face Hub.
 

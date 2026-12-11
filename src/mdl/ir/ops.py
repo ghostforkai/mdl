@@ -47,6 +47,9 @@ class LayerNorm(Op):
 class RMSNorm(Op):
     normalized_dim: int = 0
     eps: float = 1e-5
+    # Qwen3-Next/3.5 style: scale by (1 + weight), weight initialised to zero,
+    # normalisation computed in float32.
+    unit_offset: bool = False
 
 
 @dataclass
@@ -126,6 +129,78 @@ class SiLU(Op):
 @dataclass
 class Softmax(Op):
     dim: int = -1
+
+
+@dataclass
+class Sigmoid(Op):
+    pass
+
+
+@dataclass
+class L2Norm(Op):
+    """x * rsqrt(sum(x^2, dim=-1) + eps)."""
+    eps: float = 1e-6
+
+
+@dataclass
+class Split(Op):
+    """Split into consecutive pieces of the given sizes along dim."""
+    sizes: tuple[int, ...] = field(default_factory=tuple)
+    dim: int = -1
+
+
+# ---------------------------------------------------------------------------
+# Linear attention (Gated DeltaNet, as in Qwen3-Next / Qwen3.5)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CausalConv1d(Op):
+    """Depthwise causal 1D convolution over the sequence, no bias.
+
+    input/output: [B, S, channels]; weight: [channels, 1, kernel_size]
+    """
+    channels: int = 0
+    kernel_size: int = 4
+
+
+@dataclass
+class DeltaGates(Op):
+    """Per-head decay and write strength for the gated delta rule.
+
+    inputs:  a, b  [B, S, num_heads]
+    outputs: g    = -exp(A_log) * softplus(a + dt_bias)   (log-space decay, float32)
+             beta = sigmoid(b)
+    parameters: A_log [num_heads], dt_bias [num_heads]
+    """
+    num_heads: int = 0
+
+
+@dataclass
+class GatedDeltaRule(Op):
+    """The gated delta rule recurrence over the sequence (no state in or out).
+
+    inputs: q, k [B, S, num_k_heads, k_head_dim]  (L2-normalised by the caller)
+            v    [B, S, num_v_heads, v_head_dim]
+            g, beta [B, S, num_v_heads]
+    output: [B, S, num_v_heads, v_head_dim]
+
+    Q/K head i serves value heads i*r .. i*r + r - 1, with r = num_v_heads / num_k_heads.
+    Queries are scaled by 1/sqrt(k_head_dim).
+    """
+    num_k_heads: int = 0
+    num_v_heads: int = 0
+    k_head_dim: int = 0
+    v_head_dim: int = 0
+
+
+@dataclass
+class GatedRMSNorm(Op):
+    """RMSNorm(x) * weight * silu(z), normalising over the last dim.
+
+    inputs: x, z with the same shape; parameter: weight [normalized_dim]
+    """
+    normalized_dim: int = 0
+    eps: float = 1e-6
 
 
 # ---------------------------------------------------------------------------

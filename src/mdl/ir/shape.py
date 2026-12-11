@@ -118,10 +118,66 @@ def _infer(op, input_types: list[TensorType], bindings: Bindings) -> list[Tensor
             raise ShapeError(op.name, f"shape mismatch: {a.shape} vs {b.shape}")
         return [a]
 
-    # --- GELU / SiLU / Softmax ---
-    if t in ("GELU", "SiLU", "Softmax"):
+    # --- GELU / SiLU / Softmax / Sigmoid / L2Norm ---
+    if t in ("GELU", "SiLU", "Softmax", "Sigmoid", "L2Norm"):
         inputs_check(1)
         return [input_types[0]]
+
+    # --- Split ---
+    if t == "Split":
+        inputs_check(1)
+        x = input_types[0]
+        dim = op.dim if op.dim >= 0 else len(x.shape) + op.dim
+        d = bindings.resolve(x.shape[dim])
+        if isinstance(d, int) and d != sum(op.sizes):
+            raise ShapeError(op.name, f"split sizes {op.sizes} sum to {sum(op.sizes)}, dim {dim} has {d}")
+        return [TensorType((*x.shape[:dim], n, *x.shape[dim + 1:]), x.dtype) for n in op.sizes]
+
+    # --- CausalConv1d ---
+    if t == "CausalConv1d":
+        inputs_check(1)
+        x = input_types[0]
+        c = bindings.resolve(x.shape[-1])
+        if isinstance(c, int) and c != op.channels:
+            raise ShapeError(op.name, f"channels mismatch: tensor {c} != {op.channels}")
+        return [x]
+
+    # --- DeltaGates ---
+    if t == "DeltaGates":
+        inputs_check(2)
+        a, b = input_types
+        for name, x in (("a", a), ("b", b)):
+            h = bindings.resolve(x.shape[-1])
+            if isinstance(h, int) and h != op.num_heads:
+                raise ShapeError(op.name, f"{name} last dim {h} != num_heads {op.num_heads}")
+        return [TensorType(a.shape, DType.F32), b]
+
+    # --- GatedDeltaRule ---
+    if t == "GatedDeltaRule":
+        inputs_check(5)
+        q, k, v, g, beta = input_types
+        if op.num_k_heads <= 0 or op.num_v_heads % op.num_k_heads:
+            raise ShapeError(op.name, f"num_v_heads {op.num_v_heads} must be a multiple of num_k_heads {op.num_k_heads}")
+        for name, x, heads, dim in (("q", q, op.num_k_heads, op.k_head_dim),
+                                    ("k", k, op.num_k_heads, op.k_head_dim),
+                                    ("v", v, op.num_v_heads, op.v_head_dim)):
+            if len(x.shape) != 4:
+                raise ShapeError(op.name, f"{name} must be [B, S, heads, dim], got rank {len(x.shape)}")
+            got = tuple(bindings.resolve(d) for d in x.shape[2:])
+            if all(isinstance(d, int) for d in got) and got != (heads, dim):
+                raise ShapeError(op.name, f"{name} heads/dim {got} != {(heads, dim)}")
+        return [TensorType((*v.shape[:2], op.num_v_heads, op.v_head_dim), v.dtype)]
+
+    # --- GatedRMSNorm ---
+    if t == "GatedRMSNorm":
+        inputs_check(2)
+        x, z = input_types
+        last = bindings.resolve(x.shape[-1])
+        if isinstance(last, int) and last != op.normalized_dim:
+            raise ShapeError(op.name, f"normalized_dim mismatch: tensor {last} != {op.normalized_dim}")
+        if x.shape != z.shape:
+            raise ShapeError(op.name, f"x and z shapes differ: {x.shape} vs {z.shape}")
+        return [x]
 
     # --- Reshape ---
     if t == "Reshape":
