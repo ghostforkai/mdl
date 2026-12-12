@@ -217,6 +217,43 @@ class GraphBuilder:
         self.graph.add_op(MaskPadding(name=out, inputs=[input, attention_mask], outputs=[out]))
         return out
 
+    def patch_embed(self, pixel_values: str, *, in_channels: int, temporal_patch_size: int,
+                    patch_size: int, embed_dim: int, init_std: float = 0.02,
+                    name: Optional[str] = None) -> str:
+        from .ops import PatchEmbed
+        out = name or self._uid("patch_embed")
+        self.graph.add_op(PatchEmbed(
+            name=out, inputs=[pixel_values], outputs=[out], in_channels=in_channels,
+            temporal_patch_size=temporal_patch_size, patch_size=patch_size,
+            embed_dim=embed_dim, init_std=init_std,
+        ))
+        return out
+
+    def weighted_embedding(self, indices: str, weights: str, *, num_embeddings: int,
+                           embedding_dim: int, init_std: float = 0.02,
+                           name: Optional[str] = None) -> str:
+        from .ops import WeightedEmbedding
+        out = name or self._uid("weighted_embed")
+        self.graph.add_op(WeightedEmbedding(
+            name=out, inputs=[indices, weights], outputs=[out],
+            num_embeddings=num_embeddings, embedding_dim=embedding_dim, init_std=init_std,
+        ))
+        return out
+
+    def segment_mask(self, segment_ids: str, *, name: Optional[str] = None) -> str:
+        from .ops import SegmentMask
+        out = name or self._uid("segment_mask")
+        self.graph.add_op(SegmentMask(name=out, inputs=[segment_ids], outputs=[out]))
+        return out
+
+    def scatter_embeddings(self, x: str, input_ids: str, features: str, *, token_ids: tuple[int, ...],
+                           name: Optional[str] = None) -> str:
+        from .ops import ScatterEmbeddings
+        out = name or self._uid("scatter_embeddings")
+        self.graph.add_op(ScatterEmbeddings(name=out, inputs=[x, input_ids, features], outputs=[out],
+                                            token_ids=tuple(token_ids)))
+        return out
+
     def gated_rms_norm(self, x: str, z: str, *, normalized_dim: int, eps: float = 1e-6,
                        name: Optional[str] = None) -> str:
         from .ops import GatedRMSNorm
@@ -307,6 +344,29 @@ class GraphBuilder:
             name=base, inputs=[input, position_ids], outputs=[cos_out, sin_out],
             head_dim=head_dim, max_seq_len=max_seq_len, rope_theta=rope_theta,
             rope_type=rope_type, layer_type=layer_type,
+        ))
+        return cos_out, sin_out
+
+    def mrope_embedding(self, position_ids: str, *, head_dim: int, rope_theta: float = 10000.0,
+                        mrope_section: tuple[int, ...] = (11, 11, 10),
+                        name: Optional[str] = None) -> tuple[str, str]:
+        from .ops import MRoPEEmbedding
+        base = name or self._uid("mrope")
+        cos_out, sin_out = f"{base}_cos", f"{base}_sin"
+        self.graph.add_op(MRoPEEmbedding(
+            name=base, inputs=[position_ids], outputs=[cos_out, sin_out],
+            head_dim=head_dim, rope_theta=rope_theta, mrope_section=tuple(mrope_section),
+        ))
+        return cos_out, sin_out
+
+    def vision_rope_embedding(self, position_ids: str, *, head_dim: int, rope_theta: float = 10000.0,
+                              name: Optional[str] = None) -> tuple[str, str]:
+        from .ops import VisionRoPEEmbedding
+        base = name or self._uid("vision_rope")
+        cos_out, sin_out = f"{base}_cos", f"{base}_sin"
+        self.graph.add_op(VisionRoPEEmbedding(
+            name=base, inputs=[position_ids], outputs=[cos_out, sin_out],
+            head_dim=head_dim, rope_theta=rope_theta,
         ))
         return cos_out, sin_out
 

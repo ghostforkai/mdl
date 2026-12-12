@@ -92,6 +92,9 @@ class _Ctx:
         self.std_rope_outputs: set[str] = set()
         # values produced by CausalMask ops
         self.causal_masks: set[str] = set()
+        # cos/sin outputs of per-token RoPE tables (MRoPE, vision RoPE) → their
+        # half-width tables [B, S, R/2] and rotated width R, for RotaryEmbedding
+        self.rope_tables: dict[str, tuple[str, str, int]] = {}
 
     def fresh(self, prefix: str) -> str:
         n = self._counter.get(prefix, 0)
@@ -356,6 +359,94 @@ def _lower_op(op, ctx: _Ctx) -> None:
         ctx.node("Mul", [total_sum, ctx.const_scalar(f"{op.name}_E", float(E), np.float32)], outs, name=op.name)
         return
 
+    # --- Vision / multimodal ---
+    if t == "PatchEmbed":
+        # the Conv3d (stride == kernel) is a MatMul with the kernel flattened
+        w, b = f"{op.name}.weight", f"{op.name}.bias"
+        ctx.const_tensor(w, np.zeros((op.embed_dim, op.in_channels, op.temporal_patch_size,
+                                      op.patch_size, op.patch_size), dtype=np.float32))
+        ctx.const_tensor(b, np.zeros((op.embed_dim,), dtype=np.float32))
+        w2, wt, mm = (ctx.fresh(f"{op.name}_{s}") for s in ("w2d", "wt", "mm"))
+        ctx.node("Reshape", [w, ctx.const_1d(f"{op.name}_w2d", [op.embed_dim, op.patch_dim], np.int64)], [w2],
+                 name=f"{op.name}_w2d")
+        ctx.node("Transpose", [w2], [wt], name=f"{op.name}_wt", perm=[1, 0])
+        ctx.node("MatMul", [ins[0], wt], [mm], name=f"{op.name}_mm")
+        ctx.node("Add", [mm, b], outs, name=op.name)
+        return
+
+    if t == "WeightedEmbedding":
+        idx, wts = ins
+        table = f"{op.name}.weight"
+        ctx.const_tensor(table, np.zeros((op.num_embeddings, op.embedding_dim), dtype=np.float32))
+        rows, w3, prod = (ctx.fresh(f"{op.name}_{s}") for s in ("rows", "w3", "prod"))
+        ctx.node("Gather", [table, idx], [rows], name=f"{op.name}_gather", axis=0)          # [K, N, E]
+        ctx.node("Unsqueeze", [wts, ctx.const_1d(f"{op.name}_ax", [-1], np.int64)], [w3], name=f"{op.name}_w3")
+        ctx.node("Mul", [rows, w3], [prod], name=f"{op.name}_mul")
+        ctx.node("ReduceSum", [prod, ctx.const_1d(f"{op.name}_ax0", [0], np.int64)], outs,
+                 name=op.name, keepdims=0)
+        return
+
+    if t == "SegmentMask":
+        rows, cols, eq = (ctx.fresh(f"{op.name}_{s}") for s in ("rows", "cols", "eq"))
+        ctx.node("Unsqueeze", [ins[0], ctx.const_1d(f"{op.name}_ax1", [1], np.int64)], [rows], name=f"{op.name}_rows")
+        ctx.node("Unsqueeze", [ins[0], ctx.const_1d(f"{op.name}_ax0", [0], np.int64)], [cols], name=f"{op.name}_cols")
+        ctx.node("Equal", [rows, cols], [eq], name=f"{op.name}_eq")
+        ctx.node("Unsqueeze", [eq, ctx.const_1d(f"{op.name}_ax01", [0, 1], np.int64)], outs, name=op.name)
+        return
+
+    if t == "ScatterEmbeddings":
+        # positions of the placeholder tokens, row-major (as masked_scatter fills them)
+        x, ids, feats = ins
+        nz, idx = ctx.fresh(f"{op.name}_nz"), ctx.fresh(f"{op.name}_idx")
+        eq = None
+        for i, token_id in enumerate(op.token_ids):
+            tok = ctx.const_scalar(f"{op.name}_tok", token_id, _NP_DTYPE[ctx.dtype_of(ids)])
+            hit = ctx.fresh(f"{op.name}_eq{i}")
+            ctx.node("Equal", [ids, tok], [hit], name=f"{op.name}_eq{i}")
+            if eq is not None:
+                either = ctx.fresh(f"{op.name}_or{i}")
+                ctx.node("Or", [eq, hit], [either], name=f"{op.name}_or{i}")
+                hit = either
+            eq = hit
+        ctx.node("NonZero", [eq], [nz], name=f"{op.name}_nz")                             # [2, M]
+        ctx.node("Transpose", [nz], [idx], name=f"{op.name}_idx", perm=[1, 0])            # [M, 2]
+        ctx.node("ScatterND", [x, idx, feats], outs, name=op.name)
+        return
+
+    if t in ("MRoPEEmbedding", "VisionRoPEEmbedding"):
+        # angle tables [B, S, R/2], from static per-frequency (axis, inv_freq) choices
+        R = op.head_dim
+        half = R // 2
+        pos_f, ang = ctx.fresh(f"{op.name}_pos"), ctx.fresh(f"{op.name}_ang")
+        ctx.node("Cast", [ins[0]], [pos_f], name=f"{op.name}_cast", to=TensorProto.FLOAT)
+        if t == "MRoPEEmbedding":
+            freq = 1.0 / (op.rope_theta ** (np.arange(half, dtype=np.float32) / half))
+            axis = np.zeros(half, dtype=np.int64)
+            for a in (1, 2):
+                axis[a:3 * op.mrope_section[a]:3] = a
+            sel, sel_t = ctx.fresh(f"{op.name}_sel"), ctx.fresh(f"{op.name}_sel_t")
+            ctx.node("Gather", [pos_f, ctx.const_1d(f"{op.name}_axis", axis, np.int64)], [sel],
+                     name=f"{op.name}_sel", axis=0)                                         # [half, B, S]
+            ctx.node("Transpose", [sel], [sel_t], name=f"{op.name}_sel_t", perm=[1, 2, 0])  # [B, S, half]
+            ctx.node("Mul", [sel_t, ctx.const_1d(f"{op.name}_freq", freq, np.float32)], [ang], name=f"{op.name}_ang")
+        else:
+            quarter = R // 4
+            freq = 1.0 / (op.rope_theta ** (np.arange(0, half, 2, dtype=np.float32) / half))   # [quarter]
+            p3, a3, a2 = (ctx.fresh(f"{op.name}_{s}") for s in ("p3", "a3", "a2"))
+            ctx.node("Unsqueeze", [pos_f, ctx.const_1d(f"{op.name}_ax", [-1], np.int64)], [p3], name=f"{op.name}_p3")
+            ctx.node("Mul", [p3, ctx.const_1d(f"{op.name}_freq", freq, np.float32)], [a3], name=f"{op.name}_a3")  # [N, 2, q]
+            ctx.node("Reshape", [a3, ctx.const_1d(f"{op.name}_flat", [0, 2 * quarter], np.int64)], [a2],
+                     name=f"{op.name}_a2")
+            ctx.node("Unsqueeze", [a2, ctx.const_1d(f"{op.name}_ax0", [0], np.int64)], [ang], name=f"{op.name}_ang")
+        cos_h, sin_h = ctx.fresh(f"{op.name}_cos_half"), ctx.fresh(f"{op.name}_sin_half")
+        ctx.node("Cos", [ang], [cos_h], name=f"{op.name}_cos_half")
+        ctx.node("Sin", [ang], [sin_h], name=f"{op.name}_sin_half")
+        cos_out, sin_out = outs
+        ctx.node("Concat", [cos_h, cos_h], [cos_out], name=f"{op.name}_cos", axis=-1)
+        ctx.node("Concat", [sin_h, sin_h], [sin_out], name=f"{op.name}_sin", axis=-1)
+        ctx.rope_tables[cos_out] = (cos_h, sin_h, R)
+        return
+
     # --- Padding ---
     if t == "PaddingMask":
         # additive float mask [B, 1, 1, S]: 0 for tokens, float32 min for padding
@@ -416,10 +507,7 @@ def _lower_op(op, ctx: _Ctx) -> None:
         return
 
     if t == "GELU":
-        if op.approximate:
-            ctx.node("Gelu", ins, outs, name=op.name, domain="com.microsoft")
-        else:
-            ctx.node("Gelu", ins, outs, name=op.name, domain="com.microsoft")
+        ctx.node("Gelu", ins, outs, name=op.name, approximate="tanh" if op.approximate else "none")
         return
 
     if t == "Softmax":
@@ -586,7 +674,14 @@ def _lower_op(op, ctx: _Ctx) -> None:
         q, k, cos, sin = ins
         q_out, k_out   = outs
 
-        if q_out in ctx.std_rope_outputs:
+        if cos in ctx.rope_tables:
+            # per-token tables (MRoPE, vision RoPE): standard RotaryEmbedding with 3D
+            # cos/sin [B, S, R/2] and no position_ids, on [B, H, S, D]
+            cos_h, sin_h, rotary_dim = ctx.rope_tables[cos]
+            for x, out in ((q, q_out), (k, k_out)):
+                ctx.node("RotaryEmbedding", [x, cos_h, sin_h], [out],
+                         name=f"{op.name}_{out}", interleaved=0, rotary_embedding_dim=rotary_dim)
+        elif q_out in ctx.std_rope_outputs:
             # Standard RotaryEmbedding (opset 23) on [B, H, S, D]; rotates the first
             # 2 * cache_width dims of each head and passes the rest through
             cos_cache, sin_cache = ctx.rope_caches[cos]
@@ -981,8 +1076,11 @@ def emit(
         if type(op).__name__ != "GQAAttention":
             continue
         rope = producers.get(op.inputs[0])
-        if op.inputs[3] not in ctx.causal_masks:
-            # contrib GroupQueryAttention takes no arbitrary mask: standard Attention does
+        table_rope = (type(rope).__name__ == "ApplyRoPE" and type(producers.get(rope.inputs[2])).__name__
+                      in ("MRoPEEmbedding", "VisionRoPEEmbedding"))
+        if op.inputs[3] not in ctx.causal_masks or table_rope:
+            # contrib GroupQueryAttention takes no arbitrary mask, nor per-token rotary
+            # tables: standard Attention does
             ctx.std_attention.add(op.name)
             if type(rope).__name__ == "ApplyRoPE":
                 ctx.std_rope_outputs.update(rope.outputs)

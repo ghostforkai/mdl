@@ -63,7 +63,8 @@ class Dropout(Op):
 
 @dataclass
 class Reshape(Op):
-    # target shape — symbolic dims allowed
+    # target shape: an int, -1 (inferred from the other dims), or a symbolic name,
+    # which keeps the input's size at the same position
     shape: tuple[Dim, ...] = field(default_factory=tuple)
 
 
@@ -264,6 +265,67 @@ class MaskPadding(Op):
 
 
 # ---------------------------------------------------------------------------
+# Vision / multimodal ops
+# ---------------------------------------------------------------------------
+
+@dataclass
+class PatchEmbed(Op):
+    """Linear embedding of flattened image patches (a Conv3d whose stride equals its kernel).
+
+    inputs: pixel_values [N, in_channels * temporal_patch_size * patch_size**2]
+    output: [N, embed_dim]
+    parameters: weight [embed_dim, in_channels, temporal_patch_size, patch_size, patch_size]
+                (the Conv3d layout), bias [embed_dim]
+    """
+    in_channels: int = 3
+    temporal_patch_size: int = 1
+    patch_size: int = 16
+    embed_dim: int = 0
+    init_std: float = 0.02
+
+    @property
+    def patch_dim(self) -> int:
+        return self.in_channels * self.temporal_patch_size * self.patch_size ** 2
+
+
+@dataclass
+class WeightedEmbedding(Op):
+    """Weighted sum of several embedding lookups per position, e.g. a learned position
+    table bilinearly interpolated to an image's grid.
+
+    inputs: indices [K, N] int, weights [K, N] float
+    output: [N, embedding_dim] = sum_k weight[k] * table[indices[k]]
+    """
+    num_embeddings: int = 0
+    embedding_dim: int = 0
+    init_std: float = 0.02
+
+
+@dataclass
+class SegmentMask(Op):
+    """Block-diagonal attention mask: tokens attend only within their own segment
+    (e.g. one image, or one video frame).
+
+    inputs: segment_ids [N] int
+    output: bool [1, 1, N, N], True where query and key share a segment
+    """
+    pass
+
+
+@dataclass
+class ScatterEmbeddings(Op):
+    """Replace the embeddings of placeholder tokens with external features, in order
+    (torch.masked_scatter), e.g. image and video features into the text sequence.
+
+    inputs: x [B, S, H], input_ids [B, S], features [M, H]
+            (M = number of positions whose input_id is one of token_ids; the features
+            are taken in row-major order of those positions)
+    output: [B, S, H]
+    """
+    token_ids: tuple[int, ...] = ()
+
+
+# ---------------------------------------------------------------------------
 # Attention ops
 # ---------------------------------------------------------------------------
 
@@ -275,6 +337,33 @@ class RoPEEmbedding(Op):
     rope_theta: float = 10000.0
     rope_type: str = "default"           # "default" | "llama3" | etc.
     layer_type: str = "full_attention"   # "full_attention" | "sliding_attention"
+
+
+@dataclass
+class MRoPEEmbedding(Op):
+    """Multimodal RoPE tables from 3D (temporal, height, width) positions, with the
+    frequencies interleaved across the axes as in Qwen3-VL / Qwen3.5: frequency j uses
+    the height position when j % 3 == 1 and j < 3 * mrope_section[1], the width
+    position when j % 3 == 2 and j < 3 * mrope_section[2], otherwise the temporal one.
+
+    inputs: position_ids [3, B, S]
+    outputs: cos, sin [B, S, head_dim] (head_dim = rotated width; halves repeated)
+    """
+    head_dim: int = 0
+    rope_theta: float = 10000.0
+    mrope_section: tuple[int, ...] = (11, 11, 10)
+
+
+@dataclass
+class VisionRoPEEmbedding(Op):
+    """2D RoPE tables for image patches: the first half of the rotated frequencies
+    follow the row, the second half the column (Qwen2-VL family vision encoders).
+
+    inputs: position_ids [N, 2] (row, col)
+    outputs: cos, sin [1, N, head_dim] (halves repeated)
+    """
+    head_dim: int = 0
+    rope_theta: float = 10000.0
 
 
 @dataclass

@@ -170,6 +170,62 @@ def _infer(op, input_types: list[TensorType], bindings: Bindings) -> list[Tensor
             raise ShapeError(op.name, f"attention_mask {m.shape} doesn't match the leading dims of {x.shape}")
         return [x]
 
+    # --- Vision / multimodal ---
+    if t == "PatchEmbed":
+        inputs_check(1)
+        x = input_types[0]
+        p = bindings.resolve(x.shape[-1])
+        if isinstance(p, int) and p != op.patch_dim:
+            raise ShapeError(op.name, f"patch size mismatch: tensor {p} != {op.patch_dim}")
+        return [TensorType((*x.shape[:-1], op.embed_dim), x.dtype)]
+
+    if t == "WeightedEmbedding":
+        inputs_check(2)
+        idx, w = input_types
+        if len(idx.shape) != 2 or len(w.shape) != 2:
+            raise ShapeError(op.name, f"indices and weights must be [K, N], got {idx.shape} and {w.shape}")
+        for a, b_ in zip(idx.shape, w.shape):
+            bindings.unify(a, b_, op.name)
+        return [TensorType((idx.shape[1], op.embedding_dim), w.dtype)]
+
+    if t == "SegmentMask":
+        inputs_check(1)
+        seg = input_types[0]
+        if len(seg.shape) != 1:
+            raise ShapeError(op.name, f"segment_ids must be [N], got {seg.shape}")
+        n = seg.shape[0]
+        return [TensorType((1, 1, n, n), DType.BOOL)]
+
+    if t == "ScatterEmbeddings":
+        inputs_check(3)
+        x, ids, feats = input_types
+        if tuple(x.shape[:2]) != tuple(ids.shape):
+            raise ShapeError(op.name, f"input_ids {ids.shape} doesn't match the leading dims of {x.shape}")
+        if len(feats.shape) != 2:
+            raise ShapeError(op.name, f"features must be [M, hidden], got {feats.shape}")
+        bindings.unify(x.shape[-1], feats.shape[-1], op.name)
+        return [x]
+
+    if t == "MRoPEEmbedding":
+        inputs_check(1)
+        pos = input_types[0]
+        if len(pos.shape) != 3 or bindings.unify(pos.shape[0], 3, op.name) != 3:
+            raise ShapeError(op.name, f"position_ids must be [3, B, S], got {pos.shape}")
+        if sum(op.mrope_section) != op.head_dim // 2:
+            raise ShapeError(op.name, f"mrope_section {op.mrope_section} must sum to head_dim/2 = {op.head_dim // 2}")
+        table = TensorType((pos.shape[1], pos.shape[2], op.head_dim), DType.F32)
+        return [table, table]
+
+    if t == "VisionRoPEEmbedding":
+        inputs_check(1)
+        pos = input_types[0]
+        if len(pos.shape) != 2 or bindings.unify(pos.shape[1], 2, op.name) != 2:
+            raise ShapeError(op.name, f"position_ids must be [N, 2], got {pos.shape}")
+        if op.head_dim % 4:
+            raise ShapeError(op.name, f"head_dim {op.head_dim} must be a multiple of 4")
+        table = TensorType((1, pos.shape[0], op.head_dim), DType.F32)
+        return [table, table]
+
     # --- GELU / SiLU / Softmax / Sigmoid / L2Norm ---
     if t in ("GELU", "SiLU", "Softmax", "Sigmoid", "L2Norm"):
         inputs_check(1)
@@ -234,7 +290,35 @@ def _infer(op, input_types: list[TensorType], bindings: Bindings) -> list[Tensor
     # --- Reshape ---
     if t == "Reshape":
         inputs_check(1)
-        return [TensorType(op.shape, input_types[0].dtype)]
+        x = input_types[0]
+        if sum(1 for d in op.shape if d == -1) > 1:
+            raise ShapeError(op.name, f"at most one -1 allowed in {op.shape}")
+        if -1 not in op.shape:
+            return [TensorType(op.shape, x.dtype)]
+        # name the inferred dim: exact when the input's symbolic part is a single dim
+        dims = [bindings.resolve(d) for d in x.shape]
+        syms = [d for d in dims if not isinstance(d, int)]
+        known_in = 1
+        for d in dims:
+            if isinstance(d, int):
+                known_in *= d
+        known_out = 1
+        for d in op.shape:
+            if isinstance(d, int) and d != -1:
+                known_out *= d
+        if not syms:
+            if known_in % known_out:
+                raise ShapeError(op.name, f"cannot reshape {x.shape} to {op.shape}")
+            inferred: Dim = known_in // known_out
+        elif len(syms) == 1 and known_in == known_out:
+            inferred = syms[0]
+        elif len(syms) == 1 and known_in % known_out == 0:
+            inferred = f"{syms[0]}*{known_in // known_out}"
+        elif len(syms) == 1 and known_out % known_in == 0:
+            inferred = f"{syms[0]}/{known_out // known_in}"
+        else:
+            inferred = f"{op.name}_dim"
+        return [TensorType(tuple(inferred if d == -1 else d for d in op.shape), x.dtype)]
 
     # --- Transpose ---
     if t == "Transpose":

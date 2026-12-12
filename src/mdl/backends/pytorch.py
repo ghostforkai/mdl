@@ -75,6 +75,7 @@ _PARAMETERIZED = {
     "Embedding", "Linear", "LayerNorm", "RMSNorm",
     "QKVProject", "GLULinear", "SeparateQKVProject",
     "CausalConv1d", "DeltaGates", "GatedRMSNorm", "SparseMoE",
+    "PatchEmbed", "WeightedEmbedding",
 }
 
 
@@ -131,6 +132,16 @@ def _init_stmt(op) -> Optional[ast.Assign]:
     if t == "GatedRMSNorm":
         return _self_assign(op.name, _call(
             _name("_GatedRMSNorm"), _const(op.normalized_dim), eps=_const(op.eps)))
+
+    if t == "PatchEmbed":
+        return _self_assign(op.name, _call(
+            _name("_PatchEmbed"), _const(op.in_channels), _const(op.temporal_patch_size),
+            _const(op.patch_size), _const(op.embed_dim), init_std=_const(op.init_std)))
+
+    if t == "WeightedEmbedding":
+        return _self_assign(op.name, _call(
+            _name("_WeightedEmbedding"), _const(op.num_embeddings), _const(op.embedding_dim),
+            init_std=_const(op.init_std)))
 
     if t == "QKVProject":
         # fused qkv: Linear(hidden, 3*num_heads*head_dim)
@@ -325,6 +336,29 @@ def _op_stmts(op, ctx: dict) -> list[ast.stmt]:
 
     if t == "PaddingMask":
         return assign(_call(_name("_padding_mask"), _name(ins[0])))
+
+    # --- Vision / multimodal ---
+    if t == "PatchEmbed":
+        return assign(_call(_self_attr(op.name), _name(ins[0])))
+
+    if t == "WeightedEmbedding":
+        return assign(_call(_self_attr(op.name), _name(ins[0]), _name(ins[1])))
+
+    if t == "SegmentMask":
+        return assign(_call(_name("_segment_mask"), _name(ins[0])))
+
+    if t == "ScatterEmbeddings":
+        return assign(_call(_name("_scatter_embeddings"), *[_name(x) for x in ins],
+                            ast.Tuple(elts=[_const(i) for i in op.token_ids], ctx=ast.Load())))
+
+    if t == "MRoPEEmbedding":
+        return assign(_call(_name("_mrope_embed"), _name(ins[0]), _const(op.head_dim),
+                            _const(op.rope_theta),
+                            ast.Tuple(elts=[_const(n) for n in op.mrope_section], ctx=ast.Load())))
+
+    if t == "VisionRoPEEmbedding":
+        return assign(_call(_name("_vision_rope_embed"), _name(ins[0]), _const(op.head_dim),
+                            _const(op.rope_theta)))
 
     if t == "MaskPadding":
         return assign(_call(_name("_mask_padding"), _name(ins[0]), _name(ins[1])))
@@ -743,6 +777,64 @@ _PADDING_HELPER = textwrap.dedent("""
 """).strip()
 
 
+_VISION_HELPER = textwrap.dedent("""
+    class _PatchEmbed(nn.Module):
+        # Conv3d with stride == kernel over flattened patches [N, C * T * P * P]
+        def __init__(self, in_channels, temporal_patch_size, patch_size, embed_dim, init_std=0.02):
+            super().__init__()
+            self.kernel = (in_channels, temporal_patch_size, patch_size, patch_size)
+            self.weight = nn.Parameter(torch.empty(embed_dim, *self.kernel).normal_(0, init_std))
+            self.bias = nn.Parameter(torch.zeros(embed_dim))
+
+        def forward(self, x):
+            x = x.to(self.weight.dtype).view(-1, *self.kernel)
+            return F.conv3d(x, self.weight, self.bias, stride=self.kernel[1:]).view(x.size(0), -1)
+
+    class _WeightedEmbedding(nn.Module):
+        # sum_k weights[k, n] * weight[indices[k, n]]
+        def __init__(self, num_embeddings, embedding_dim, init_std=0.02):
+            super().__init__()
+            self.weight = nn.Parameter(torch.empty(num_embeddings, embedding_dim).normal_(0, init_std))
+
+        def forward(self, indices, weights):
+            return (F.embedding(indices, self.weight) * weights[..., None].to(self.weight.dtype)).sum(0)
+
+    def _segment_mask(segment_ids):
+        # [N] → bool [1, 1, N, N]: attend only within the same segment
+        return (segment_ids[:, None] == segment_ids[None, :])[None, None]
+
+    def _scatter_embeddings(x, input_ids, features, token_ids):
+        mask = torch.isin(input_ids, torch.tensor(token_ids, device=input_ids.device))[..., None].expand_as(x)
+        return x.masked_scatter(mask, features.to(x.dtype))
+
+    def _mrope_embed(position_ids, head_dim, theta, mrope_section):
+        # position_ids [3, B, S] → cos, sin [B, S, head_dim]; frequencies interleaved
+        # across the (t, h, w) axes: THWTHW...TT
+        half = head_dim // 2
+        freq = 1.0 / (theta ** (torch.arange(0, half, dtype=torch.float32,
+                                              device=position_ids.device) / half))
+        axis = torch.zeros(half, dtype=torch.long, device=position_ids.device)
+        for a in (1, 2):
+            axis[a:3 * mrope_section[a]:3] = a
+        pos = position_ids.float()[axis, :, :].permute(1, 2, 0)      # [B, S, half]
+        t = pos * freq
+        t = torch.cat([t, t], dim=-1)
+        return t.cos(), t.sin()
+
+    def _vision_rope_embed(position_ids, head_dim, theta):
+        # position_ids [N, 2] (row, col) → cos, sin [1, N, head_dim]
+        quarter = head_dim // 4
+        freq = 1.0 / (theta ** (torch.arange(0, 2 * quarter, 2, dtype=torch.float32,
+                                              device=position_ids.device) / (2 * quarter)))
+        t = (position_ids.float()[..., None] * freq).flatten(1)       # [N, head_dim / 2]
+        t = torch.cat([t, t], dim=-1)[None]
+        return t.cos(), t.sin()
+""").strip()
+
+_VISION_OPS = {"PatchEmbed", "WeightedEmbedding", "SegmentMask", "ScatterEmbeddings",
+               "MRoPEEmbedding", "VisionRoPEEmbedding"}
+
+
 def _op_types(graph: Graph) -> set[str]:
     found = set()
     for op in graph.ops:
@@ -875,4 +967,6 @@ def emit(graph: Graph, *, class_name: Optional[str] = None) -> str:
         helpers.append(_MOE_HELPER)
     if types & {"PaddingMask", "MaskPadding"}:
         helpers.append(_PADDING_HELPER)
+    if types & _VISION_OPS:
+        helpers.append(_VISION_HELPER)
     return imports + "\n\n" + "\n\n\n".join(helpers) + "\n\n\n" + ast.unparse(module) + "\n"

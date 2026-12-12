@@ -13,6 +13,7 @@ Models:
     smollm2-1.7b        SmolLM2-1.7B
     qwen3.5             Qwen3.5 dense text model (tiny default config)
     qwen3.5-moe         Qwen3.5-MoE text model (tiny config, with the training aux loss)
+    qwen3.5-vl          Qwen3.5 with the vision encoder, images and video (tiny config)
 
 Flags:
     --emit              also print the generated PyTorch source
@@ -70,6 +71,32 @@ def build_graph(model: str):
             **(moe if model == "qwen3.5-moe" else {}),
         )
         return build_qwen3_5_for_causal_lm(cfg), LLAMA_INPUTS
+
+    if model == "qwen3.5-vl":
+        from mdl.models.qwen3_5 import (
+            Qwen35Config, Qwen35VisionConfig, Qwen35VLConfig, build_qwen3_5_for_conditional_generation,
+        )
+        cfg = Qwen35VLConfig(
+            text=Qwen35Config(
+                num_hidden_layers=4, hidden_size=64, intermediate_size=128,
+                num_attention_heads=4, num_key_value_heads=2, head_dim=64,
+                linear_num_key_heads=2, linear_num_value_heads=4,
+                linear_key_head_dim=16, linear_value_head_dim=16, vocab_size=1000,
+                mrope_section=(3, 3, 2),
+            ),
+            vision=Qwen35VisionConfig(depth=2, hidden_size=32, intermediate_size=64, num_heads=2,
+                                      patch_size=4, num_position_embeddings=64, out_hidden_size=64),
+            image_token_id=999, video_token_id=998,
+        )
+        return build_qwen3_5_for_conditional_generation(cfg), {
+            "input_ids":                TensorType(("B", "S"), DType.I64),
+            "position_ids":             TensorType((3, "B", "S"), DType.I64),
+            "pixel_values":             TensorType(("N", cfg.vision.patch_dim), DType.F32),
+            "vision_position_ids":      TensorType(("N", 2), DType.I64),
+            "vision_pos_embed_indices": TensorType((4, "N"), DType.I64),
+            "vision_pos_embed_weights": TensorType((4, "N"), DType.F32),
+            "vision_segment_ids":       TensorType(("N",), DType.I64),
+        }
 
     if model.startswith("smollm2"):
         from transformers import AutoConfig

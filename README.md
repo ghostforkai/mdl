@@ -92,7 +92,7 @@ uv run python scripts/export_smollm2_onnx.py --html smollm2.html
 | PyTorch | `mdl.backends.pytorch` | Builds a Python AST: parameters in `__init__`, statements in `forward`. `mdl.runtime.compile` turns it into a live class, and `load_weights` maps a state dict onto it. |
 | ONNX | `mdl.backends.onnx` | Breaks ops down into standard ONNX nodes, or fuses them into ONNX Runtime contrib ops (RoPE + attention → `com.microsoft.GroupQueryAttention`, experts → `com.microsoft.MoE`). Gated DeltaNet uses the standard `LinearAttention` op (opset 27). Removes dead nodes. `save` puts weights over 2 GiB in a sidecar `.data` file. |
 
-**Ops:** Embedding, Linear, LayerNorm, RMSNorm, Dropout, Reshape, Transpose, Chunk, Unbind, Gather, Add, Mul, GELU, SiLU, Softmax, QKV projection (fused and separate), full / sliding-window / grouped-query attention, causal and padding masks, RoPE (full or partial), GLU, Gated DeltaNet (causal conv, gated delta rule, gated RMSNorm), top-k mixture of experts with load-balancing loss, CLS and masked-mean pooling, If / ForLoop / WhileLoop, and cross-entropy / MSE / BCE losses.
+**Ops:** Embedding, Linear, LayerNorm, RMSNorm, Dropout, Reshape, Transpose, Chunk, Unbind, Gather, Add, Mul, GELU, SiLU, Softmax, QKV projection (fused and separate), full / sliding-window / grouped-query attention, causal and padding masks, RoPE (full or partial, 3D multimodal, 2D vision), GLU, Gated DeltaNet (causal conv, gated delta rule, gated RMSNorm), top-k mixture of experts with load-balancing loss, patch embedding, interpolated position embeddings, per-image / per-frame attention masks, image and video features scattered into the token sequence, CLS and masked-mean pooling, If / ForLoop / WhileLoop, and cross-entropy / MSE / BCE losses.
 
 ## Models
 
@@ -104,6 +104,7 @@ uv run python scripts/export_smollm2_onnx.py --html smollm2.html
 | ModernBERT (global + sliding attention) | `mdl.models.modernbert` | `scripts/run_modernbert.py` |
 | Qwen3.5, dense text (Gated DeltaNet + gated attention) | `mdl.models.qwen3_5` | |
 | Qwen3.5-MoE, text (routed + shared experts) | `mdl.models.qwen3_5` | |
+| Qwen3.5 and Qwen3.5-MoE with images and video (ViT encoder, 3D MRoPE) | `mdl.models.qwen3_5` | |
 
 The example scripts load pretrained weights from the Hugging Face Hub.
 
