@@ -3,7 +3,7 @@ import os
 import sys
 from dataclasses import dataclass, field
 from typing import Optional
-from .types import TensorType, DType, Dim
+from .types import TensorType, Dim
 from .ops import Op
 
 
