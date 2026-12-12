@@ -22,7 +22,8 @@ Standards for anyone, human or agent, changing this repo.
 
 ## Adding a model or op
 
-- Every new op gets: the dataclass (`mdl/ir/ops.py`), a `GraphBuilder` method, a shape rule (`mdl/ir/shape.py`), and lowering in each supported backend (PyTorch and ONNX).
+- Ops are grouped by family (core, tensor, attention, padding, linear_attention, moe, vision, control_flow, loss), with the same module names in `mdl/ir/ops/`, `mdl/backends/pytorch/` and `mdl/backends/onnx/`. A new op goes in its family's module in each, or in a new family module imported by each package's `__init__.py`.
+- Every new op gets: the dataclass with its shape rule as `infer()` (`mdl/ir/ops/<family>.py`, exported from `mdl/ir/ops/__init__.py`), a `GraphBuilder` method (`mdl/ir/graph.py`), and a lowering in each backend: `@forward` (plus `@module_init` if it owns parameters, and `helper(...)` for emitted helper code) in `mdl/backends/pytorch/<family>.py`, `@lowering` in `mdl/backends/onnx/<family>.py`. `tests/test_op_coverage.py` fails until all of these exist.
 - Test against Hugging Face transformers with a tiny random config. Perturb all weights so default initialisations can't hide a wrong mapping or formula. Compare:
   - logits, for PyTorch and for ONNX in onnxruntime, at several sequence lengths;
   - training loss and every parameter's gradient (the PyTorch output must stay trainable);

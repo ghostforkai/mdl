@@ -39,7 +39,7 @@ def _unbind(op, ctx: dict):
 
 @forward("Gather")
 def _gather(op, ctx: dict):
-    return assign(op, _call(_name("torch_gather"), _name(op.inputs[0]), _const(op.dim), _name(op.inputs[1])))
+    return assign(op, _call(_attr("torch", "index_select"), _name(op.inputs[0]), _const(op.dim), _name(op.inputs[1])))
 
 
 @forward("CLSPool")

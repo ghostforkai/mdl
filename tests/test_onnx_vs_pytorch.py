@@ -98,3 +98,48 @@ def test_save_and_run_from_file(tmp_path, external):
     sess = ort.InferenceSession(str(tmp_path / "m.onnx"), providers=["CPUExecutionProvider"])
     got = sess.run(None, {"input_ids": ids.numpy(), "position_ids": pos.numpy()})[0]
     np.testing.assert_allclose(got, expected, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# Ops no built-in model uses yet
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("dim", [0, 1, -1])
+def test_gather_selects_along_dim(dim):
+    from mdl.ir.graph import GraphBuilder
+    from mdl.ir.shape import infer_shapes
+    b = GraphBuilder("G")
+    b.output(b.gather(b.input("x"), b.input("index"), dim=dim, name="picked"))
+    graph = b.build()
+    x = torch.randn(4, 5, 6)
+    index = torch.tensor([3, 0, 0, 2])
+    types = {"x": TensorType((4, 5, 6)), "index": TensorType((4,), DType.I64)}
+    expected = x.index_select(dim, index)
+    assert infer_shapes(graph, types)["picked"].shape == tuple(expected.shape)
+    torch.testing.assert_close(mdl_compile(graph, "G")()(x, index), expected)
+    compare(graph, types, {"x": x, "index": index})
+
+
+def test_softmax():
+    from mdl.ir.graph import GraphBuilder
+    b = GraphBuilder("Sm")
+    b.output(b.softmax(b.input("x"), dim=1))
+    graph = b.build()
+    x = torch.randn(3, 7, 2)
+    torch.testing.assert_close(mdl_compile(graph, "Sm")()(x), x.softmax(1))
+    compare(graph, {"x": TensorType((3, 7, 2))}, {"x": x})
+
+
+def test_mse_and_bce_losses():
+    import torch.nn.functional as F
+    from mdl.ir.graph import GraphBuilder
+    b = GraphBuilder("L")
+    pred, target = b.input("pred"), b.input("target")
+    b.output(b.mse_loss(pred, target))
+    b.output(b.bce_with_logits_loss(pred, target))
+    pred_t, target_t = torch.randn(4, 3, requires_grad=True), torch.rand(4, 3)
+    mse, bce = mdl_compile(b.build(), "L")()(pred_t, target_t)
+    torch.testing.assert_close(mse, F.mse_loss(pred_t, target_t))
+    torch.testing.assert_close(bce, F.binary_cross_entropy_with_logits(pred_t, target_t))
+    (mse + bce).backward()
+    assert pred_t.grad is not None

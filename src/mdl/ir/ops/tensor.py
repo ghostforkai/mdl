@@ -110,13 +110,21 @@ class Split(Op):
 
 @dataclass
 class Gather(Op):
-    """Index select along dim 0 — used for sparse MLM prediction."""
+    """Index select along `dim` (torch.index_select / ONNX Gather), e.g. picking the
+    masked positions for sparse MLM prediction.
+
+    inputs: x, index [K] int
+    output: x with dim `dim` replaced by K
+    """
     dim: int = 0
 
     def infer(self, input_types: list[TensorType], bindings: Bindings) -> list[TensorType]:
         self._check_inputs(input_types, 2)
         x, idx = input_types
-        return [TensorType((idx.shape[0], *x.shape[1:]), x.dtype)]
+        if len(idx.shape) != 1:
+            raise ShapeError(self.name, f"index must be 1-D, got {idx.shape}")
+        dim = self.dim if self.dim >= 0 else len(x.shape) + self.dim
+        return [TensorType((*x.shape[:dim], idx.shape[0], *x.shape[dim + 1:]), x.dtype)]
 
 
 @dataclass

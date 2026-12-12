@@ -286,6 +286,12 @@ class GraphBuilder:
         self.graph.add_op(GELU(name=out, inputs=[input], outputs=[out], approximate=approximate))
         return out
 
+    def softmax(self, input: str, *, dim: int = -1, name: Optional[str] = None) -> str:
+        from .ops import Softmax
+        out = name or self._uid("softmax")
+        self.graph.add_op(Softmax(name=out, inputs=[input], outputs=[out], dim=dim))
+        return out
+
     def silu(self, input: str, *, name: Optional[str] = None) -> str:
         from .ops import SiLU
         out = name or self._uid("silu")
@@ -317,6 +323,13 @@ class GraphBuilder:
         outs = [f"{base}_{i}" for i in range(count)]
         self.graph.add_op(Unbind(name=base, inputs=[input], outputs=outs, dim=dim))
         return outs
+
+    def gather(self, input: str, index: str, *, dim: int = 0, name: Optional[str] = None) -> str:
+        """input.index_select(dim, index), index 1-D."""
+        from .ops import Gather
+        out = name or self._uid("gather")
+        self.graph.add_op(Gather(name=out, inputs=[input, index], outputs=[out], dim=dim))
+        return out
 
     def cls_pool(self, input: str, *, name: Optional[str] = None) -> str:
         from .ops import CLSPool
@@ -478,6 +491,18 @@ class GraphBuilder:
         self.graph.add_op(CrossEntropyLoss(
             name=out, inputs=[logits, labels], outputs=[out], ignore_index=ignore_index,
         ))
+        return out
+
+    def mse_loss(self, input: str, target: str, *, name: Optional[str] = None) -> str:
+        from .ops import MSELoss
+        out = name or self._uid("mse_loss")
+        self.graph.add_op(MSELoss(name=out, inputs=[input, target], outputs=[out]))
+        return out
+
+    def bce_with_logits_loss(self, logits: str, targets: str, *, name: Optional[str] = None) -> str:
+        from .ops import BCEWithLogitsLoss
+        out = name or self._uid("bce_loss")
+        self.graph.add_op(BCEWithLogitsLoss(name=out, inputs=[logits, targets], outputs=[out]))
         return out
 
     # ------------------------------------------------------------------
